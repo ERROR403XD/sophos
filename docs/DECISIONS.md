@@ -1,0 +1,34 @@
+# 技术决策记录（DECISIONS / ADR）
+
+> 记录"为什么这么选"。状态：**已定** / **待定**（待定项需在标注批次前定稿并回写本文）。
+
+| # | 决策 | 状态 | 结论 |
+|---|---|---|---|
+| 001 | 后端语言与框架 | 已定 | Python 3.10+ / FastAPI（onnxruntime·opencv·ffmpeg 生态友好，自动 API 文档） |
+| 002 | 数据库 | 已定 | SQLite + SQLAlchemy 2.0（单机单用户零运维；face 级数据预计 <10⁵ 行足够；预留迁 PG） |
+| 003 | 推理运行时 | 已定 | ONNX Runtime，CPU 优先；模型统一 ONNX 格式，provider 可配预留 GPU |
+| 004 | 人脸检测器 | 已定 | 首选 SCRFD（`det_10g.onnx`，insightface buffalo_l，快且准）；**MTCNN 作为可切换备选**（需求点名，接口保留） |
+| 005 | 性别与特征模型 | 已定 | genderage.onnx（性别/年龄）过滤女性；MobileFaceNet（ArcFace w600k_mbf）512 维 embedding；5 点对齐 112×112 |
+| 006 | 颜值基线模型 | **已定（M4 落地）** | SCUT-FBP5500 预训练 ResNet-18 回归：HF `Gustrd/SCUT-FBP5500-PyTorch-Model`（MIT；源为 Torch7 Caffe 转换权重，键名 group1/group2.fullyconnected 需映射到 torchvision 结构）→ `beauty_scut.onnx`；raw 1-5 分映射 0-100；输入=bbox 外扩 25% 裁剪（非 arcface 对齐图，训练集是整张正脸照）。etrain 源（Google Drive）已失效弃用 |
+| 007 | 人脸聚类 | 已定（MVP） | 视频内余弦阈值聚类（agglomerative/Chinese Whispers），阈值默认 0.68 可配；跨视频合并列为扩展 |
+| 008 | 个性化训练方案 | 方向已定，映射细节**待定（M6 前）** | 先轻量：embedding+base_score 为特征，Ridge/MLP 头（sklearn），版本化+指标门槛；微调 backbone（PyTorch）列为后续可选项。两种评分统一映射 0-100（thumbs 的 up/down 数值映射 M6 定稿）；两两对比分支见 ADR-013 |
+| 009 | 前端 | 已定 | Vue3 + Vite + Element Plus；构建产物由 FastAPI 静态托管（单容器部署） |
+| 010 | 视频播放 | 已定（MVP） | HTTP Range 直读源文件（mp4/webm/m4v/h264-mov）；不支持的格式 UI 标记；ffmpeg 转码 M7 评估 |
+| 011 | 任务模型 | 已定（MVP） | 进程内单 worker 线程 + job 表（断点续跑）；不引入 celery/redis |
+| 012 | 模型文件分发 | **已定（M3/M4 实测）** | `scripts/download_models.py`（curl 优先，支持 `--zip` 本地包与 `--pkg buffalo_l`）；beauty 模型由 `convert_beauty_model.py` 从 HF 权重导出（需临时装 torch，运行时不依赖）；HF/GitHub 直链在本机网络可用，Google Drive 不可用 |
+| 013 | 对比评分（两两比较） | 已定（2026-09-16 用户新增需求） | 第三种评分方式：A/B 面容选更好一张，存 `pair_comparison`（DATA_MODEL §2.9）；训练时与绝对评分共用打分头，pair 走 pairwise logistic（RankNet/Bradley-Terry 式）联合损失；不维护 Elo 双分数体系，训练前 UI 排序仍用 base_score；选对策略默认"base_score 差 ≤10 的未对比对优先" |
+
+## 关键理由补充
+
+- **ADR-004/005**：insightface 官方模型包（buffalo_l）单文件即可获得检测+性别+特征三件套，质量经过大规模验证；MTCNN（facenet-pytorch 导出 ONNX）作为对照以防 SCRFD 在特定素材上表现异常。
+- **ADR-006**：SCUT-FBP5500 是最常用的公开颜值数据集（5500 人、5 分制、多人标注），训练回归头的成本低（MobileNet/ResNet backbone，CPU 可推理）；输出 1-5 分线性映射 0-100。
+- **ADR-007**：需求是"一个视频可形成多张有明显区别的面容"，视频内聚类即可满足；跨视频同人合并引入身份漂移风险，列为扩展。
+- **ADR-011**：预计单机使用，处理吞吐瓶颈在 ffmpeg 与 CPU 推理，单 worker 串行已足够，且显著降低断点续跑的复杂度。
+
+## 许可与合规备忘
+
+| 组件 | 许可要点 |
+|---|---|
+| insightface 模型（buffalo_l 等） | 非商业研究用途 |
+| SCUT-FBP5500 数据集 | 学术研究用途 |
+| 本项目产出 | 个人本地工具定位；处理全程不出本机 |

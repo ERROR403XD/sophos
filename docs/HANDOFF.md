@@ -1,0 +1,197 @@
+# 交接文档（HANDOFF）
+
+> **新接手者读这里**。维护规则：每个批次结束时在最上方新增一节"交接记录"；进行中的批次随时更新"当前进行中"。
+> 阅读顺序：README → 本文 → DEVELOPMENT_PLAN → ARCHITECTURE / DATA_MODEL / API_DESIGN → DECISIONS。
+
+## 当前状态快照
+
+- **最新完成批次**：M5（WebUI 第一版），2026-09-16
+- **下一批次**：M6（用户偏好接续训练），入口指引见下方 M5 交接记录
+- **版本**：v0.5.0
+- **项目根**：`X:\Sophos`
+
+## 当前进行中
+
+无（M5 已收口，等待 M6 开工）。
+
+---
+
+## 交接记录 — M5（2026-09-16）
+
+### 完成内容
+- **M5 后端（新增端点全部带测试）**：
+  - `GET /api/faces/pair?strategy=similar|random`（`services/pairs.py` 选对：similar 优先分差≤10、random 任意；排除已对比对；全对比完 → 404 NO_PAIR）
+  - `POST /api/faces/pair/compare`（winner≠loser 校验、存在性校验）→ `pair_comparison` 表
+  - `POST /api/faces/{id}/rating`（score 1-10 / thumbs up|down 校验）+ `GET /api/ratings/stats`（histogram/pair_count/unique_faces_rated）
+  - faces 列表/详情增加 `my_rating`（最新一条）与代表帧 `timestamp_sec`（批量查询）；unrated 过滤修了 count 未过滤的 bug
+- **前端**（`frontend/`，Vue3+Vite+ElementPlus，手写工程 + npm install 79 包 + build 成功）：
+  - 四个 tab：评分（卡片流/1-10 按钮/👍👎/跳过/自动下一张/批量进度）、对比（A/B 点选/策略切换/换一对）、视频库（对照表排序搜索分页/行点击播放器弹窗）、任务与设置（目录增删/扫描处理触发/job 表 2s 轮询）
+  - `main.py` 挂载 `frontend/dist`（html=True；dist 缺失时 API-only 模式）
+- **node 便携版**：`tools/node-v22.23.2-win-x64/`（node 22.23.2 / npm 10.9.8），用前 `set PATH=X:\Sophos\tools\node-v22.23.2-win-x64;%PATH%`
+
+### 测试与验证结果
+- `python -m pytest`：**32 passed**
+- 真实浏览器（IAB）验收实录：①评分页空状态正确 → 新增 lena_b.mp4 处理出 identity#2（base 58.3）→ 评分卡片完整渲染 → 点击「7」→ 自动下一张 → 空状态（闭环）②对比页策略切换 + NO_PAIR 空状态 ③视频库表（综合分 64.1 标签）→ 行点击 → 播放器 readyState=4、3s 视频播放中、无错误 ④任务页 job 表 4 条历史（进度/结果/错误）全对
+- 截图存档：会话 artifacts（视频库页）
+
+### 已知问题与未尽事宜
+- 多人对比的真实交互待用户真实片源入库复核（单人库下 pair 只能验证空状态与 API 语义）
+- mkv/avi 的 415 提示路径未在浏览器实测（后端逻辑有测试，风险低）
+- 构建产物 1.1MB JS（Element Plus 全量引入），可后续按需引入优化
+- git 仍未安装（持续遗留项）
+
+### 下一步入口（M6 开工指引）
+1. `pip install scikit-learn joblib`（requirements 取消注释）
+2. `services/personalizer.py` 按 ARCHITECTURE §3.6/§3.7 + ADR-008/013 实现：
+   - 训练集：identity 级，X = mean_embedding + base_score + quality；Y = 评分映射 0-100（score:(v-1)/9*100；thumbs up=100/down=10——定稿后回写 ADR-008）；同一 identity 取最新；pair 样本走 pairwise logistic（共用打分头）
+   - 模型 Ridge 起步（sklearn），版本存 `data/models/personalizer/v{n}.joblib` + meta.json（n_samples/mae/r2）
+   - `POST /api/train/start`（job）+ `GET /api/train/status|versions` + `POST /api/train/activate/{version}`（写 kv `active_pers_model`）
+   - 启用后：批量更新 face_score.personalized_score + `aggregator.recompute_all`（滚动更新）
+   - 自动触发：每新增 `SOPHOS_AUTO_TRAIN_EVERY`(30) 条评分；样本 <20 拒绝训练（409 NOT_ENOUGH_SAMPLES）
+3. WebUI 训练页（新 tab）：样本量/指标/版本列表/启用按钮
+4. 测试：合成评分数据训练冒烟、启用后 video_score 重算、两评分映射、pairwise 路径
+5. 收口：pytest 全绿 + 浏览器验证"评分→训练→个性化分变化"闭环 + 三份文档回写
+
+---
+
+## 交接记录 — M4（2026-09-16）
+
+### 完成内容
+- **颜值模型定稿（ADR-006 已解决）**：etrain 源 Google Drive 已失效 → 换源 HF `Gustrd/SCUT-FBP5500-PyTorch-Model`（MIT）。关键坑：该权重是 Torch7 Caffe 转换链路产物，模型卡写的 `models.resnet18` 结构是错的——实际张量形状与 torchvision ResNet-18 一致，仅命名不同（stem 在 `group1.` 下、块内卷积在 `layer*.B.group1.` 下、fc 叫 `group2.fullyconnected`）。`scripts/convert_beauty_model.py` 做键名映射后 strict 加载成功，导出**单文件** `beauty_scut.onnx`（44.7MB，注意新导出器会拆 .data 外部文件，须 `dynamo=False`），torch/ort 数值一致（maxdiff 2.4e-07）
+- **打分实测定稿**（`scripts/probe_beauty.py`）：预处理 = bbox 外扩 25% → 短边 256 → 中心裁 224 → /255 → ImageNet 归一化 RGB。lena 人脸区 raw≈3.59（→64.7 分），整图对照 2.19（构图敏感，行为正常）。不喂 arcface 对齐图（训练集是整张正脸照）
+- `services/scorer.py`：BaseScorer（ONNX，0-100 映射，版本 `scut_resnet18_v1`）
+- `services/aggregator.py`：top-3 均值 + 路人过滤（n_samples≥2 或代表帧质量≥0.35）→ `video_score` 滚动更新；process 完成即聚合
+- 流水线接入：抽帧循环内逐样本打分（FaceSample.base_score），代表样本分写 `face_score`；beauty 模型缺失时警告并跳过（不阻塞处理）
+- 修 bug：videos API `_score_payload.identity_count` 键覆盖 video 行面容数（曾恒返回 null）
+- **M5 前置已备**：node v22.23.2 + npm 10.9.8 便携版解压至 `tools/node-v22.23.2-win-x64/`（npm 用 `tools\node-...\npm.cmd`）
+
+### 测试与验证结果
+- `python -m pytest`：**27 passed**（新增聚合器 3 项 + 打分链路端到端 1 项；M3 的"无分"断言改为条件断言）
+- torch 2.14.0+cpu / torchvision / onnx / onnxscript 已入 venv，**仅为转换期依赖**（requirements.txt 注释说明，运行时不装）
+
+### 已知问题与未尽事宜
+- 颜值模型只做了 lena 单点合理性实测；**真实片源 20 张人工抽检**待用户入库后做（计划项保留）
+- 训练集为 SCUT-FBP5500（多为亚洲+欧美正脸照），对动画/侧脸/大角度的泛化未知
+- git 仍未安装（跨批次版本管理建议项）
+
+### 下一步入口（M5 开工指引）
+1. **前端初始化**：`cd frontend && set PATH=X:\Sophos\tools\node-v22.23.2-win-x64;%PATH% && npm create vite@latest . -- --template vue` → `npm i element-plus axios`；vite.config 设 `server.proxy: {'/api':'http://127.0.0.1:8000'}`
+2. 三个页面（契约见 `docs/API_DESIGN.md`，无需改后端）：评分页（`GET /api/faces?unrated=1` 卡片流 + POST rating + 自动下一张）、视频库页（`GET /api/videos` 表格排序 + stream 播放弹窗）、任务页（workdirs/scan/process + jobs 轮询）
+3. **对比评分（ADR-013，M5 新增需求）**：`GET /api/faces/pair`（选对策略 similar/random，排除已对比对）+ `POST /api/faces/pair/compare` 后端端点——**这两个端点还没实现**，写完再接 UI；数据落 `pair_comparison` 表（M4 已建好）
+4. 构建产物托管：`npm run build` → FastAPI StaticFiles 挂 `frontend/dist`（main.py 预留位置）
+5. 收口：pytest 全绿 + 浏览器全流程验收（目录→扫描→处理→评分/对比→视频表→在线播放）+ 三份文档回写
+
+---
+
+## 交接记录 — M3（2026-09-16）
+
+### 完成内容
+- **前置落地**：ffmpeg 9.0.1 绿色版解压至 `tools/ffmpeg-9.0.1-essentials_build/`（frame_sampler 自动定位 PATH > tools）；模型三件套已装 `data/models/`（det_500m 2.5MB / genderage 1.3MB / w600k_mbf 13.6MB，来自 buffalo_s）；M3 依赖入 venv（**numpy 2.5.3 + onnxruntime 1.30 + opencv 5.0**，Python 3.13 必须 numpy≥2.1，requirements 已定稿）
+- `frame_sampler.py`：间隔抽帧 + 定位 + 清理；`clustering.py`：Chinese Whispers（余弦阈值）
+- `face_engine.py`：SCRFD→对齐→genderage→embedding 全链 + 质量过滤；**两个实测定稿**（关键交接资产）：
+  - SCRFD 解码修复：anchor 中心必须先 reshape(K,2) 再 stack 复制（曾因 3-D 直接 stack 轴序错误导致框落到 (0,0) 格，用探针逐位比对定位）
+  - 预处理实测（`scripts/probe_models.py` 可复现）：genderage = **96×96、raw 0-255、RGB**（置信度 0.999；BGR 会退化成 0.46 均匀输出——探针标签曾打反，已修正）；fc1=[女,男,age/100]，**gender 0=女**；w600k_mbf = (x-127.5)/127.5 RGB 112
+- `pipeline.py`：process 流水线（幂等：重跑级联删派生数据，**存在用户评分则拒绝重处理**；单视频失败不阻塞；即处理即清帧）；帧/缩略图读写走 imdecode/imencode（Windows 中文路径安全）
+- API：`POST /api/process/start`、`GET /api/faces(/{id})`、`/api/thumbs/{id}.jpg` 静态托管
+- 修 bug：videos API `_score_payload.identity_count` 键覆盖 video 行面容数（曾恒返回 null）
+
+### 测试与验证结果
+- `python -m pytest`：**23 passed**（M2 9 项 + M3 14 项；lena 真人视频端到端：检测 0.81 → female_prob 0.999 → 1 identity + 缩略图 + API 全通）
+- 探针脚本保留：`scripts/probe_models.py`（预处理实测）、`probe_scrfd*.py`（布局排查过程，可删）
+
+### 已知问题与未尽事宜
+- 多人真实视频的聚类效果与性别过滤准确性未验证（无真实片源）——用户首次入库后人工抽检，阈值 `SOPHOS_CLUSTER_THRESHOLD`(0.68) 可调
+- 未安装 git（建议项持续遗留）；det_10g（更准检测器）未下载，`--pkg buffalo_l` 可选
+- 抽帧时间戳为近似值（帧序号×间隔），非精确 PTS
+
+### 下一步入口（M4 开工指引）
+1. **SCUT 颜值模型定稿（ADR-006，当前最大风险）**：调研顺序 a) 开源 ONNX 预训练权重（github 搜 scut-fbp onnx/beauty predict）；b) 下载 SCUT-FBP5500 数据集（~1.9GB，学术许可）自训 MobileNet 回归头并导出 ONNX；c) 过渡占位：用 embedding 线性代理分（仅打通链路，不可信）
+2. `services/scorer.py`：`BaseScorer` 接口 + ONNX 推理（输入=对齐 112 图，输出 0-100），落 `face_score.base_score + base_model_version`
+3. `services/aggregator.py`：top-K(3) 平均 + 路人过滤（n_samples≥2 或质量阈值）→ `video_score`；处理完成即滚动更新
+4. 接入点：process 流水线在聚类后调用 scorer；`GET /api/videos` 排序字段此时开始有值
+5. 测试：聚合公式/top-K/dirty 重算；打分链路用假 scorer 单测 + 真模型冒烟
+6. 收口：pytest 全绿 + 三份文档回写（批次纪律）
+
+---
+
+## 交接记录 — M2（2026-09-16）
+
+### 完成内容
+- 文档：**两两对比评分**已入体系（ADR-013、DATA_MODEL §2.9 `pair_comparison` 表、API §3.6 pair 端点、M5/M6 计划项）——现在共三种评分方式
+- 配置：`app/config.py`（pydantic-settings，SOPHOS_ 前缀 + .env；work_dirs 支持 JSON 数组/分号分隔）
+- 数据库：`app/db/models.py` 九张表建齐 + `session.py`（init_engine 幂等）+ `services/kv.py`（工作目录存 kv_setting）
+- 扫描：`services/scanner.py`——递归+扩展名过滤+增量（新增/变更→pending、消失→missing 不删行、复现→恢复），跳过隐藏目录
+- 任务：`services/jobs.py`（单 worker 线程 + 队列 + job 进度/结果/错误落库 + 启动清理遗留 queued/running）与 `services/pipeline.py`（scan 已实现；process/train 为 M3/M6 的明确报错占位）
+- API（统一错误体 {code,message}）：health / workdirs(GET·POST·DELETE) / scan-start(202、409 防重) / jobs(列表/详情) / videos(分页·搜索·状态过滤·白名单排序) / videos/{id} / videos/{id}/stream（Range 206）
+
+### 环境/依赖变化
+- venv 已装齐 M2 依赖；确认 X: 为 SMB 网络盘（\\192.168.50.100\CODE）→ SQLite **不启用 WAL**、**不启用外键强制**（级联删除由应用层负责，已写入 db 模块 docstring）
+
+### 测试与验证结果
+- `python -m pytest`：**9 passed**（scanner 增量×2、workdirs CRUD、scan 任务端到端、409、列表/详情、Range/415/404、health）
+- 真实 HTTP 冒烟（uvicorn 8010 + curl）：health ok(v0.2.0) → 添加目录 → scan job done(result added=1) → videos 列表出片 → `Range: bytes=0-99` → **206** + 100 字节
+
+### 已知问题与未尽事宜
+- 宿主机无 git（建议项未完成）、无 ffmpeg（M3 必需）；Range 语义用合成文件验证，真实编码视频播放验证并入 M3
+- videos 搜索未转义 LIKE 通配符（%/_），MVP 接受
+- job 无取消端点（状态机已预留 cancelled）
+
+### 下一步入口（M3 开工指引）
+1. **前置**：安装 ffmpeg（`winget install Gyan.FFmpeg`），验证 `ffmpeg -version`；装不上则先写代码、真实运行依赖 M7 容器
+2. **模型**：编写 `scripts/download_models.py` 下载 SCRFD det_10g / genderage / w600k_mbf 到 `data/models/`（来源与校验见 data/models/README.md；insightface buffalo_l zip 需解包）
+3. 实现：`frame_sampler.py`（subprocess 调 ffmpeg）→ `face_engine.py`（ONNX 封装 + 假引擎单测隔离）→ `clustering.py` → process 流水线接入 `pipeline.py`（幂等：重跑先删该 video 的 face/identity/score 行）
+4. API：`POST /api/process/start`、`GET /api/faces`、`/api/thumbs/{id}.jpg`（StaticFiles 挂载 data/thumbs）
+5. 收口：pytest 全绿 + 真实视频全链路冒烟 + 按"批次间交接纪律"更新三份文档
+
+---
+
+## 交接记录 — M1（2026-09-16）
+
+### 完成内容
+- 全套文档：README、ARCHITECTURE、DATA_MODEL、API_DESIGN、DEVELOPMENT_PLAN、HANDOFF、DECISIONS
+- 工程骨架：`backend/app` stub（main/config + services 占位模块）、`backend/tests/test_health.py`、`frontend|docker|scripts|data/models` 占位 README、`.gitignore`
+- 技术选型定稿（12 条 ADR）与 7 个批次计划（含验收标准、风险表、交接纪律）
+
+### 环境/依赖状态
+| 项 | 状态 |
+|---|---|
+| Python | 3.13.15，位于 `C:\Users\Wang\AppData\Local\Programs\Python\Python313\python.exe`，**不在 PATH** |
+| venv | ✅ 已创建 `backend\.venv`；M2 依赖（fastapi/uvicorn/sqlalchemy/pydantic/pytest 等）**已安装** |
+| git | **未安装**（建议 M2 安装并做首次提交） |
+| ffmpeg | 宿主机未装（M3 前需装，或依赖 M7 容器内置） |
+| Docker | 未验证（M7 使用） |
+| 命令行环境 | cmd（无 bash 工具链；`tail` 等不可用） |
+| 磁盘 | ⚠️ X: 为**网络映射盘** `\\192.168.50.100\CODE`（venv 在其上运行正常，但 IO 延迟高；模型/数据库落 `data/` 时注意性能） |
+
+### 可运行性验证（已实测）
+- `python -m pytest`（backend 目录）：**1 passed**（`tests/test_health.py` 骨架冒烟）
+- `uvicorn app.main:app --port 8000` 启动成功，`GET /api/health` 返回 `{"status":"ok","version":"0.1.0"}`
+- ONNX 模型文件均未下载（M3 的 download_models.py 负责落地）
+
+### 未尽事宜（移交下一批次）
+- 见 `DEVELOPMENT_PLAN.md` M2 任务清单（9 项）。
+
+### 下一步入口（M2 开工指引）
+1. 建议先装 git（可选）并 `git init` + 首次提交（tag `v0.1.0`）。
+2. 创建 venv 并安装 M2 依赖（requirements.txt 中 M2 段已可直接安装）：
+   ```cmd
+   cd /d X:\Sophos\backend
+   C:\Users\Wang\AppData\Local\Programs\Python\Python313\python.exe -m venv .venv
+   .venv\Scripts\pip install -r requirements.txt
+   ```
+3. 按序实现：`config.py` → `db/`（一次建齐八张表）→ `services/scanner.py` → `services/jobs.py` → API 路由 → `stream`。
+4. 完成后执行 `python -m pytest`，按"批次间交接纪律"更新三份文档。
+
+---
+
+## 交接记录模板（每批次复制一份填写，新记录放最上方）
+
+```markdown
+## 交接记录 — Mx（日期）
+### 完成内容
+### 环境/依赖变化
+### 新增/修改的关键文件
+### 测试与验证结果（pytest 输出摘要、人工验收记录）
+### 已知问题与未尽事宜
+### 下一步入口（下一批次开工指引）
+```

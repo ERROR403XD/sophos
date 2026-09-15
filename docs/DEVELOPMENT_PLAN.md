@@ -1,0 +1,135 @@
+# 开发计划与进度表（DEVELOPMENT_PLAN）
+
+> 本项目分多个批次完成。**每个批次结束时必须**：勾选本表 → 在 `HANDOFF.md` 顶部新增交接记录 → 更新 `README.md` 批次状态表。
+> 图例：⬜ 未开始 · 🚧 进行中 · ✅ 完成 · ⏸️ 阻塞/搁置
+
+## 进度总览
+
+| 批次 | 主题 | 状态 | 完成日期 |
+|---|---|---|---|
+| M1 | 文档、目录骨架、README、进度表 | ✅ | 2026-09-16 |
+| M2 | 后端核心骨架：配置 / DB / 扫描 / 视频表 / 在线播放 | ✅ | 2026-09-16 |
+| M3 | 人脸引擎：抽帧 / 检测 / 性别 / 特征 / 聚类 / 面容库 | ✅ | 2026-09-16 |
+| M4 | 基础打分 + 视频综合分（滚动更新） | ✅ | 2026-09-16 |
+| M5 | WebUI 第一版 | ✅ | 2026-09-16 |
+| M6 | 用户偏好接续训练 | ⬜ | |
+| M7 | Docker 部署与端到端收尾 | ⬜ | |
+
+版本号约定：M1→v0.1.x，M2→v0.2.x … M7→v1.0.0。
+
+---
+
+## M1 — 文档与工程骨架 ✅（2026-09-16）
+
+- [x] README、架构、数据模型、API 设计、本计划、HANDOFF、DECISIONS 七份文档
+- [x] 目录骨架 + 后端 stub（可 import、`/api/health` 可用）+ `.gitignore`
+- [x] 风险清单与决策记录初版
+
+出口条件：文档齐备、结构可续建、HANDOFF 指明 M2 入口。✅
+
+## M2 — 后端核心骨架 ✅（2026-09-16）
+
+**目标**：不依赖任何视觉模型，先把"目录 → 视频表 → 在线播放"跑通。
+
+- [x] 环境：venv 已建（宿主 Python 3.13）；M2 依赖已装
+- [x] `app/config.py`：pydantic-settings，`SOPHOS_` 前缀环境变量 + `.env`
+- [x] `app/db/`：SQLAlchemy engine/session + 九张表建齐（含新增 `pair_comparison`，ADR-013）
+- [x] `app/services/scanner.py`：递归扫描 + 扩展名过滤 + 增量（新增/变更→pending、消失→missing、复现→恢复）
+- [x] `app/services/jobs.py`：后台 worker 线程 + job 表 + 进度/结果上报 + 启动清理遗留任务
+- [x] API：health / workdirs / scan-start / jobs / videos（分页/搜索/排序）/ videos/{id} / stream（Range 206）
+- [x] `tests/`：扫描增量×2、workdirs、扫描任务端到端、409 防重、视频列表/详情、Range/415/404、health —— 9 项全绿
+- [ ] （建议）宿主机安装 git 并完成首次提交（tag v0.2.0）—— git 未安装，遗留
+
+**验收说明**：合成文件 + Range 测试已覆盖验收语义（宿主机暂无 ffmpeg 与真实样片）；真实编码视频的全链路播放验证并入 M3 入口。
+
+## M3 — 人脸引擎与面容库 ✅（2026-09-16）
+
+**目标**：视频 → 女性面容库（identity + 缩略图）全链路。
+
+- [x] `scripts/download_models.py`：模型下载（curl 优先，支持 `--zip` 本地包）；已装 buffalo_s 三件套（det_500m / genderage / w600k_mbf）
+- [x] `frame_sampler.py`：ffmpeg 按间隔抽帧（ffmpeg 绿色版置于 `tools/`，自动定位 PATH > tools/ffmpeg*/bin）
+- [x] `face_engine.py`：SCRFD 解码（修复 anchor 堆叠轴序 bug，探针逐位比对定位）→ 5 点对齐 112×112 → genderage（**实测定稿：96×96、raw 0-255、RGB，gender 0=女**）→ MobileFaceNet（(x-127.5)/127.5 RGB）→ 质量过滤；`scripts/probe_models.py` 等 3 个探针脚本保留备用
+- [x] `clustering.py`：Chinese Whispers 余弦阈值聚类 → face_identity + 代表帧缩略图
+- [x] `process` 流水线接入 jobs：幂等（重跑先级联删；存在用户评分则拒绝重处理）、单视频失败不阻塞整批、抽帧目录即处理即清理
+- [x] API：process-start / faces 列表与详情 / thumbs 静态托管（Unicode 安全读写）
+- [x] `tests/`：抽帧×3、引擎 lena 实测×5、聚类×3、流水线端到端×3（含 lena 真人视频出库、无人脸视频、模型缺失明确报错）——合计 **23 passed**
+
+**验收说明**：lena 真人视频全链路验证通过（检测 score 0.81、female_prob 0.999、产出 identity+缩略图）；多人视频聚类效果待用户真实片源入库后复核（M4 人工抽检一并做）。
+
+## M4 — 基础打分与视频综合分 ✅（2026-09-16）
+
+- [x] `scorer.py`：接入 SCUT-FBP5500 预训练 ResNet-18（**权重换源定稿**：HF `Gustrd/SCUT-FBP5500-PyTorch-Model` MIT 权重 → `scripts/convert_beauty_model.py` 键名映射（Torch7 转换遗留命名 group1/group2.fullyconnected）→ `beauty_scut.onnx` 单文件 44.7MB，torch/ort 数值一致）
+- [x] 打分合理性实测（`scripts/probe_beauty.py`）：lena 人脸区域裁剪 raw≈3.4-3.6（→60-65 分），整图对照 2.19（构图敏感，行为正常）；预处理定稿：bbox 外扩 25% → 短边 256 → 中心裁 224 → ImageNet 归一化 RGB
+- [x] face_score 落库（base_score + base_model_version）
+- [x] `aggregator.py`：top-3 平均 + 路人过滤（n_samples≥2 或代表帧质量≥0.35）→ video_score 滚动更新（处理完成即算）
+- [x] `GET /api/videos` 排序/筛选/搜索生效（final_score 排序；修复 _score_payload 键覆盖 video 面容数的 bug）
+- [x] `tests/`：聚合公式/top-K/路人过滤/重算覆盖 ×3、打分链路端到端 ×1（ beauty 模型就位断言 0-100 分落库）
+- [ ] 人工抽检真实片源 20 张（无真实样本，随用户首次入库进行）
+
+**验收说明**：pytest **27 passed**。base_score/视频综合分已全链路落库（含 lena 真人视频）。
+
+## M5 — WebUI 第一版 ✅（2026-09-16）
+
+- [x] Vue3 + Vite + Element Plus 工程（手写工程文件，node 便携版 `tools/node-v22.23.2-win-x64/`）；dev 模式 proxy `/api`→8000；构建产物由 FastAPI StaticFiles 托管（dist 缺失时自动 API-only 模式）
+- [x] 评分页：面容卡片流（缩略图/基础分/来源+时间点）+ 1-10 按钮组 + 👍👎 + 跳过 + 评分后自动下一张 + unrated 优先 + 批量进度
+- [x] **对比模式（ADR-013 后端+前端）**：`GET /api/faces/pair`（similar/random 选对策略、排除已对比对、NO_PAIR 空状态）+ `POST /api/faces/pair/compare` + A/B 点选 UI；配套 `POST /api/faces/{id}/rating`、`GET /api/ratings/stats`（histogram/pair_count/unique）、faces 列表 `my_rating`/unrated 过滤/代表帧时间点
+- [x] 视频库页：对照表（综合分标签/基础分/个性化分/面容数/状态，排序+搜索+筛选+分页）+ 行点击播放器弹窗（Range 流式，实测 readyState=4 正常播放）
+- [x] 任务/设置页：工作目录增删、扫描/处理触发、任务表 2 秒轮询（进度/结果/错误）
+- [x] 测试：**32 passed**（新增 pair 选对策略/排除/穷尽 + rating 校验/统计/unrated 过滤 5 项）
+- [x] 真实浏览器验收（IAB 实测）：四个 tab 全部渲染正确；评分卡片点击 7 分→自动下一张→空状态闭环；视频行点击→播放器弹窗流式播放 3s 视频；任务表显示历史 job 进度与结果
+
+**验收说明**：浏览器全流程走通——目录→扫描→处理→评分→视频表→在线播放 ✓（单人对比的成对交互由 API 测试覆盖，多人真实片源场景待用户入库复核）。
+
+## M6 — 用户偏好接续训练 ⬜
+
+- [ ] `personalizer.py`：训练数据构建（identity 级，评分映射规则定稿见 ADR-008）、Ridge/MLP 训练、holdout 指标（MAE/R²）、版本化存储与"启用/回滚"
+- [ ] pairwise 分支：pair_comparison 参与联合训练（pairwise logistic + 绝对评分回归，可加权；ADR-013）
+- [ ] 触发机制：手动按钮 + 每新增 N 条评分自动（默认 30）；启用后批量重算 personalized_score 与 video_score（滚动更新）
+- [ ] API：train-start / status / versions / activate
+- [ ] WebUI 训练页：样本量、指标、历史版本、启用
+- [ ] `tests/`：小样本训练冒烟、启用/回滚后分数重算正确性
+
+**验收标准**：累计 ~200 条评分后训练出的个性化模型使"用户偏好的面容"排名整体上移（指标达标），UI 中分数可见变化。
+
+## M7 — Docker 部署与收尾 ⬜
+
+- [ ] `docker/Dockerfile`：python 基础镜像 + ffmpeg + 依赖；多阶段构建前端；模型层缓存
+- [ ] `docker/docker-compose.yml`：`/videos:ro` 与 `./data` 卷；环境变量示例 `.env.example`
+- [ ] 首次启动引导：模型下载脚本、工作目录配置
+- [ ] 端到端验收：容器内完成 M5 全流程
+- [ ] README 定稿（快速开始改为一键 compose）；数据库备份说明；（可选）mkv/avi 转码播放评估结论回写 ARCHITECTURE §3.5
+
+**验收标准**：新机器 `docker compose up -d` 后全功能可用。
+
+---
+
+## 环境要求与备注
+
+| 依赖 | 现状（2026-09-16） | 备注 |
+|---|---|---|
+| Python 3.13.15 | ✅ `C:\Users\Wang\AppData\Local\Programs\Python\Python313\python.exe`（不在 PATH） | 本项目 target ≥3.10 |
+| git | ❌ 未安装 | M2 建议安装（版本管理利于跨批次交接） |
+| ffmpeg | ❌ 宿主机未装 | M3 前需装（winget/choco）或依赖 M7 容器；`frame_sampler` 需运行时调用 |
+| Docker | 待确认 | M7 使用 |
+| pip 源 | — | 国内网络建议 `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple` |
+
+## 风险与应对
+
+| 风险 | 影响 | 应对 |
+|---|---|---|
+| SCUT-FBP5500 开源 ONNX 权重不可得 | M4 延误 | **已解决（M4）**：HF `Gustrd/SCUT-FBP5500-PyTorch-Model`（MIT）权重经键名映射转 ONNX，实测可用；etrain 源的 Google Drive 文件已失效 |
+| InsightFace 系模型为非商业许可 | 合规 | 项目定位个人本地工具；已在 README 声明 |
+| mkv/avi 等格式浏览器不能直接播 | M5 播放体验 | MVP 明确标记不支持；M7 评估 ffmpeg 转码 |
+| 视频量大导致处理慢 | 体验 | jobs 断点续跑 + 串行低优先级处理 + 抽帧间隔可调 |
+| Windows 路径/中文文件名 | 稳定性 | 全程 `pathlib` + UTF-8；容器内路径映射需与 DB 一致（M7 重点测试） |
+| numpy/onnxruntime 版本兼容 | 安装失败 | **已解决（M3）**：Python 3.13 需 numpy≥2.1 + onnxruntime≥1.20（requirements 已定稿并安装验证） |
+| 聚类阈值不当（过合/过散） | 面容库质量 | 阈值可配（默认 0.68）；M3 用真实样本回归测试 |
+| 跨批次上下文丢失 | 交接 | **每批次结束强制更新 HANDOFF.md 与本表**（见文首纪律） |
+
+## 批次间交接纪律（强制）
+
+1. 勾选本文件对应任务与总览表；
+2. `HANDOFF.md` 顶部新增交接记录（用其内置模板）；
+3. 更新 `README.md` 的"开发批次与当前进度"表；
+4. 完成一次提交（若 git 可用）并打 tag；
+5. 跑通全部 pytest 后再宣布批次完成。
