@@ -13,7 +13,7 @@ copy .env.example .env
 
 docker compose up -d --build
 
-:: 首次：下载模型（约 30MB，进 data/models 卷，只需一次）
+:: 首次：下载模型（约 80MB：insightface 三件套 + R2 头部姿态模型，进 data/models 卷，只需一次）
 docker compose run --rm sophos python scripts/download_models.py
 
 :: 打开 http://localhost:8000
@@ -22,7 +22,12 @@ docker compose run --rm sophos python scripts/download_models.py
 ## 关键约定（Windows 宿主必读）
 
 - **容器内路径即数据库路径**：`video.path` 存容器内路径（`/videos/...`）。添加工作目录时一律填 `/videos`；换宿主目录只改 `.env` 映射，不动数据库。
-- **模型不打进镜像**：体积（beauty 44.7MB + 三件套 17MB）与非商业许可原因，`./data` 卷挂载提供；镜像重建不丢数据。
+- **模型不打进镜像**：体积与非商业许可原因，`./data` 卷挂载提供；镜像重建不丢数据。
+  - `download_models.py` 可自动下载：det_500m / genderage / w600k_mbf（insightface）+ headpose_resnet18（R2 姿态模型，缺它姿态回退启发式）。
+  - **无法下载、需从开发机复制**（转换产物，缺失会降级）：`beauty_scut.onnx`（缺→颜值分跳过）、
+    `clip_vitb32_face.onnx` + `clip_vitb32_prompts.npz`（缺→性别门控降级为仅 genderage，R2 双票失效）。
+    把开发机 `data/models/` 下这三个文件拷到 Docker 宿主 compose 目录的 `data/models/` 即可。
+  - 验证：`docker compose run --rm sophos ls /app/data/models`
 - **视频只读挂载**：`/videos:ro`，系统只维护路径、不复制文件。
 - 数据库备份：`docker compose exec sophos python scripts/backup_db.py`（或宿主机直接跑 `python scripts/backup_db.py`），输出到 `data/backups/`。
 
