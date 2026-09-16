@@ -1,7 +1,8 @@
-"""任务处理器注册表（M2 起；M3 补齐 process 全流水线）。
+"""任务处理器注册表（M2 起；M3 补齐 process 全流水线；R1 调整面容准入 ADR-014）。
 
 - scan：调用 scanner.scan_all（M2）
-- process：抽帧 → 人脸检测/性别/特征 → 视频内聚类 → 面容库 + 缩略图（M3）
+- process（R1 顺序）：抽帧 → 样本级门控（尺寸/截断/质量/姿态）+ 全候选 embed
+  → 视频内聚类 → identity 级性别裁决 → 合并 pass → 样本修剪/rep 优选 → 面容库 + 缩略图
 - train：M6 实现（personalizer）
 """
 from __future__ import annotations
@@ -21,14 +22,20 @@ from app.config import settings
 from app.db.models import Face, FaceIdentity, FaceScore, Job, PairComparison, UserRating, Video
 from app.services import frame_sampler
 from app.services import aggregator
-from app.services.face_engine import FaceEngine
+from app.services.face_engine import FaceEngine, FaceSample
 from app.services.jobs import register_handler
 from app.services.kv import get_work_dirs
-from app.services.clustering import cluster_embeddings
+from app.services.clustering import cluster_embeddings, merge_groups
 from app.services.scorer import BaseScorer
 from app.services.scanner import scan_all
 
 log = logging.getLogger("sophos.pipeline")
+
+# R1/P1：单样本 identity 无投票修正，女性裁决用更严阈值（PLAN_v1.0.1 §1.2，写死）
+SINGLE_SAMPLE_FEMALE_THRESHOLD = 0.65
+
+_OCCLUSION_CLEAN_BELOW = 0.6  # occlusion_score < 此值视为"干净样本"（PLAN §2.3）
+_POSE_RANK = {"frontal": 0, "near": 1, "side": 2}
 
 _engine: FaceEngine | None = None
 _scorer: BaseScorer | None | str = None  # None=未初始化, "missing"=模型缺失（只警告一次）
@@ -110,6 +117,104 @@ def _pick_frames_dir(video_id: int) -> Path:
     return Path(settings.data_dir) / "frames" / str(video_id)
 
 
+# ---------------- R1(P1/P2/P3)：identity 级裁决与整理（ADR-014） ----------------
+
+def _is_clean(s: FaceSample) -> bool:
+    """干净样本 = 非疑似遮挡（occlusion_score 低于阈值）。"""
+    return s.occlusion_score is None or s.occlusion_score < _OCCLUSION_CLEAN_BELOW
+
+
+def _sample_rank(s: FaceSample) -> tuple[int, int, float]:
+    """组内排序键：干净优先 → 姿态正面优先（frontal>near>side）→ 质量降序。
+
+    rep 优选（P3/3c）与 mean_embedding 修剪（P3/3b）共用：同 identity 有正面
+    清晰样本时绝不选模糊侧面做代表（直接影响缩略图与 base_score 输入）。
+    """
+    return (0 if _is_clean(s) else 1,
+            _POSE_RANK.get(s.pose_class or "", 3),
+            -(s.quality_score or 0.0))
+
+
+def _gender_filter(groups: list[list[int]], samples: list[FaceSample]) -> list[list[int]]:
+    """identity 级女性裁决（R1/P1，ADR-014）：组内 female_prob 均值 ≥ 阈值才保留。
+
+    - 组均值稀释男性偶发误判（组内绝大多数帧 fp<0.5 才会被拒）；
+    - 单样本 identity 无投票修正，用更严的 SINGLE_SAMPLE_FEMALE_THRESHOLD；
+    - 未过阈值 → 整组连同样本删除（面容库只含女性语义）。
+    """
+    keep: list[list[int]] = []
+    for group in groups:
+        mean_fp = float(np.mean([samples[i].female_prob for i in group]))
+        threshold = (settings.female_identity_threshold if len(group) > 1
+                     else SINGLE_SAMPLE_FEMALE_THRESHOLD)
+        if mean_fp >= threshold:
+            keep.append(group)
+    return keep
+
+
+def _persist_groups(session: Session, video: Video,
+                    samples: list[FaceSample], groups: list[list[int]]) -> int:
+    """组 → face_identity/face/缩略图/分 入库（R1 语义，独立函数便于单测）。
+
+    - rep 优选：干净 > 姿态正面 > 质量高（P3/3c）；
+    - mean_embedding：干净样本内取 top-N（P3/3b）；全遮挡（无干净样本）→ 置空
+      （personalizer 据此剔出训练集，P2 特征隔离）；
+    - occluded=1 + occluded_source=auto：多数样本疑似遮挡或整组无干净样本。
+    """
+    n_identities = 0
+    thumbs_dir = Path(settings.data_dir) / "thumbs"
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    scorer = get_scorer()
+    for group in groups:
+        identity = FaceIdentity(video_id=video.id, n_samples=len(group))
+        session.add(identity)
+        session.flush()
+
+        ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))
+        clean = [idx for idx in ranked if _is_clean(samples[idx])]
+        identity.female_prob_mean = round(
+            float(np.mean([samples[i].female_prob for i in group])), 4)  # R1(P1)
+        pool = clean[:max(1, settings.max_samples_per_identity)]
+        if pool:
+            identity.mean_embedding = np.mean(
+                [samples[i].embedding for i in pool], axis=0
+            ).astype(np.float32).tobytes()
+        if not clean or (len(group) - len(clean)) * 2 > len(group):
+            identity.occluded = 1
+            identity.occluded_source = "auto"
+
+        rep_sample = samples[ranked[0]]
+        rep_face_id = None
+        for idx in group:
+            s = samples[idx]
+            face = Face(video_id=video.id, identity_id=identity.id,
+                        timestamp_sec=s.timestamp_sec,
+                        bbox_x1=s.bbox[0], bbox_y1=s.bbox[1],
+                        bbox_x2=s.bbox[2], bbox_y2=s.bbox[3],
+                        det_score=s.det_score, quality_score=s.quality_score,
+                        female_prob=s.female_prob,
+                        pose_yaw=s.pose_yaw, pose_pitch=s.pose_pitch,
+                        pose_class=s.pose_class,
+                        occlusion_score=s.occlusion_score,
+                        embedding=s.embedding.tobytes())
+            session.add(face)
+            session.flush()
+            if idx == ranked[0]:
+                rep_face_id = face.id
+        identity.rep_face_id = rep_face_id
+        thumb = thumbs_dir / f"{identity.id}.jpg"
+        ok, buf = cv2.imencode(".jpg", rep_sample.aligned)
+        if ok:
+            buf.tofile(str(thumb))  # Unicode 安全写入
+        if rep_sample.base_score is not None:
+            session.add(FaceScore(identity_id=identity.id,
+                                  base_score=rep_sample.base_score,
+                                  base_model_version=scorer.version if scorer else None))
+        session.flush()
+        n_identities += 1
+    return n_identities
+
+
 def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
     _reset_video_faces(session, video.id)
     video.status = "processing"
@@ -122,7 +227,7 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
         frames = frame_sampler.sample_frames(
             video.path, frames_dir, interval_sec=settings.sample_interval_sec,
             ffmpeg_exe=settings.ffmpeg_exe)
-        samples = []
+        samples: list[FaceSample] = []
         for i, frame_path in enumerate(frames):
             # 等间隔抽帧的第 i 帧近似时间点 = i × interval
             # cv2.imread 对 Windows 非 ASCII 路径不可靠，用 imdecode
@@ -130,11 +235,14 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
             img = cv2.imdecode(data, cv2.IMREAD_COLOR)
             if img is None:
                 continue
+            # R1(P1)：不再按性别丢弃样本——全部候选进聚类，identity 级再裁决
             frame_samples = engine.process_frame(
                 img, timestamp_sec=i * settings.sample_interval_sec,
                 det_thresh=settings.det_threshold,
                 min_face=settings.min_face_size,
-                female_threshold=settings.female_threshold)
+                min_quality=settings.min_quality,
+                max_yaw_deg=settings.max_yaw_deg,
+                max_pitch_deg=settings.max_pitch_deg)
             if scorer is not None:
                 for s in frame_samples:
                     try:
@@ -146,43 +254,16 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
         frame_sampler.cleanup_frames(frames_dir)
 
     n_identities = 0
+    dropped_gender_groups = 0
     if samples:
-        groups = cluster_embeddings(
-            np.stack([s.embedding for s in samples]),
-            threshold=settings.cluster_threshold)
-        thumbs_dir = Path(settings.data_dir) / "thumbs"
-        thumbs_dir.mkdir(parents=True, exist_ok=True)
-        for group in groups:
-            identity = FaceIdentity(video_id=video.id, n_samples=len(group))
-            session.add(identity)
-            session.flush()
-            group_embs = []
-            rep_sample, rep_face_id = None, None
-            for idx in group:
-                s = samples[idx]
-                face = Face(video_id=video.id, identity_id=identity.id,
-                            timestamp_sec=s.timestamp_sec,
-                            bbox_x1=s.bbox[0], bbox_y1=s.bbox[1],
-                            bbox_x2=s.bbox[2], bbox_y2=s.bbox[3],
-                            det_score=s.det_score, quality_score=s.quality_score,
-                            female_prob=s.female_prob, embedding=s.embedding.tobytes())
-                session.add(face)
-                session.flush()
-                group_embs.append(s.embedding)
-                if rep_sample is None or s.quality_score > rep_sample.quality_score:
-                    rep_sample, rep_face_id = s, face.id
-            identity.rep_face_id = rep_face_id
-            identity.mean_embedding = np.mean(group_embs, axis=0).astype(np.float32).tobytes()
-            thumb = thumbs_dir / f"{identity.id}.jpg"
-            ok, buf = cv2.imencode(".jpg", rep_sample.aligned)
-            if ok:
-                buf.tofile(str(thumb))  # Unicode 安全写入
-            if rep_sample.base_score is not None:
-                session.add(FaceScore(identity_id=identity.id,
-                                      base_score=rep_sample.base_score,
-                                      base_model_version=scorer.version if scorer else None))
-            session.flush()
-            n_identities += 1
+        embs = np.stack([s.embedding for s in samples])
+        # R1 流水线顺序（ADR-014）：聚类 → 性别裁决 → 合并 pass → 修剪/入库
+        groups = cluster_embeddings(embs, threshold=settings.cluster_threshold)
+        n_after_cluster = len(groups)
+        groups = _gender_filter(groups, samples)
+        dropped_gender_groups = n_after_cluster - len(groups)
+        groups = merge_groups(embs, groups, threshold=settings.merge_threshold)
+        n_identities = _persist_groups(session, video, samples, groups)
 
     video.status = "done"
     video.identity_count = n_identities
@@ -190,7 +271,8 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
         video.status_msg = "no female faces found"
     session.commit()
     aggregator.recompute_video(session, video.id)  # 滚动更新视频-分数对照表
-    return {"identities": n_identities, "samples": len(samples)}
+    return {"identities": n_identities, "samples": len(samples),
+            "gender_rejected_groups": dropped_gender_groups}
 
 
 def process_handler(session: Session, job: Job, params: dict) -> None:

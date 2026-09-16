@@ -15,6 +15,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
+from app.db.migrations import run_migrations
 from app.db.models import Base
 
 _engine: Engine | None = None
@@ -32,6 +33,7 @@ def init_engine(settings: Settings) -> Engine:
         connect_args={"check_same_thread": False, "timeout": 30},
     )
     Base.metadata.create_all(_engine)
+    run_migrations(_engine)  # R1：对已存在的表补新列（幂等）
     SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False, autoflush=False)
     return _engine
 

@@ -64,7 +64,11 @@ def latest_rating_map(session: Session) -> dict[int, tuple[str, str]]:
 
 
 def identity_features(session: Session) -> dict[int, np.ndarray]:
-    """identity -> 特征向量 [embedding(512), base/100, rep_quality]。"""
+    """identity -> 特征向量 [embedding(512), base/100, rep_quality]。
+
+    R1(P2)：mean_embedding 为空的 identity（整组无干净样本，fully-occluded）
+    不产出特征——既不进训练集，也不写个性化分（其评分仍计入统计与页面展示）。
+    """
     rows = session.execute(
         select(FaceIdentity, FaceScore, Face.quality_score)
         .outerjoin(FaceScore, FaceScore.identity_id == FaceIdentity.id)
@@ -72,8 +76,9 @@ def identity_features(session: Session) -> dict[int, np.ndarray]:
     ).all()
     feats: dict[int, np.ndarray] = {}
     for identity, score, quality in rows:
-        emb = np.frombuffer(identity.mean_embedding, dtype=np.float32) \
-            if identity.mean_embedding else np.zeros(512, dtype=np.float32)
+        if identity.mean_embedding is None:
+            continue  # fully-occluded：无干净样本 embedding，剔除出个性化链路
+        emb = np.frombuffer(identity.mean_embedding, dtype=np.float32)
         base = (score.base_score if score and score.base_score is not None else 50.0) / 100.0
         q = quality if quality is not None else 0.0
         feats[identity.id] = np.concatenate([emb, np.array([base, q], dtype=np.float32)])

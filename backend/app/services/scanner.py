@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Video
+from app.services.streamer import probe_codec
 
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm",
@@ -74,6 +75,8 @@ def _scan_root(root: str, session: Session, existing: dict[str, Video],
         if row is None:
             row = Video(path=p, filename=f.name, dir_path=_norm(root_path),
                         size_bytes=st.st_size, mtime=st.st_mtime, status="pending")
+            # R1(P4)：落库即探测编码（同步，单条 <100ms；失败留空播放期再试）
+            row.vcodec, row.acodec = probe_codec(str(f))
             session.add(row)
             existing[p] = row
             report.added += 1
@@ -82,6 +85,7 @@ def _scan_root(root: str, session: Session, existing: dict[str, Video],
             row.mtime = st.st_mtime
             row.status = "pending"
             row.status_msg = None
+            row.vcodec, row.acodec = probe_codec(str(f))  # 文件已变化，重探测
             report.changed += 1
         elif row.status == "missing":
             # 文件重新出现且未变化：有面容结果则恢复 done，否则回 pending

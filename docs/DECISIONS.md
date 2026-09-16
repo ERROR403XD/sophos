@@ -17,6 +17,8 @@
 | 011 | 任务模型 | 已定（MVP） | 进程内单 worker 线程 + job 表（断点续跑）；不引入 celery/redis |
 | 012 | 模型文件分发 | **已定（M3/M4 实测）** | `scripts/download_models.py`（curl 优先，支持 `--zip` 本地包与 `--pkg buffalo_l`）；beauty 模型由 `convert_beauty_model.py` 从 HF 权重导出（需临时装 torch，运行时不依赖）；HF/GitHub 直链在本机网络可用，Google Drive 不可用 |
 | 013 | 对比评分（两两比较） | 已定（2026-09-16 用户新增需求） | 第三种评分方式：A/B 面容选更好一张，存 `pair_comparison`（DATA_MODEL §2.9）；训练时与绝对评分共用打分头，pair 走 pairwise logistic（RankNet/Bradley-Terry 式）联合损失；不维护 Elo 双分数体系，训练前 UI 排序仍用 base_score；选对策略默认"base_score 差 ≤10 的未对比对优先" |
+| 014 | 面容准入（R1，P1/P2） | **已定（R1 落地）** | **先聚类、identity 级裁决**替代样本级性别过滤（根因：genderage 在模糊/侧脸上波动大，单帧即成 identity 造成男性假阳性）：全部候选样本 embed → Chinese Whispers → 组内 female_prob 均值 ≥0.60 保留（单样本 identity 用更严的 0.65 写死）。样本级门控管"能不能作证据"：尺寸(64px)/**截断**(出画>20%边长剔除)/**质量门**(≥0.15 真实生效)/**姿态**(5 点启发式 yaw>80°/pitch>40° 剔除，只剔极端；定标 scripts/probe_pose.py)。遮挡三规则：库内保留可评分；mean_embedding 只用干净样本(occlusion_score<0.6)；全遮挡 identity 置空 embedding 剔出训练集。合并 pass(≥0.78)+top-N(16) 修剪解决同人碎裂（P3） |
+| 015 | 播放三档（R1，P4） | **已定（R1 落地）** | 按**编码能力**分档替代扩展名一刀切：扫描期 ffprobe 探测 vcodec/acodec 入库（失败播放期再试）。①direct：mp4/m4v/webm/mov 且 h264/vp9+aac/opus（探测失败乐观直出，保持 M2 行为）；②remux：容器不兼容但 h264+aac → `ffmpeg -c copy` fMP4 管道（秒开 CPU≈0；-map 0:v:0 -map 0:a:0? 防字幕轨 mux 失败）；③transcode：其余 → libx264 veryfast crf23+aac fMP4 管道。②③走 StreamingResponse，客户端断开 kill 子进程，Semaphore 限流(默认 1)；`SOPHOS_TRANSCODE_ENABLED=false` 回退 415；响应头 `X-Sophos-Stream-Mode` 供前端提示。转码缓存列为后续可选 |
 
 ## 关键理由补充
 

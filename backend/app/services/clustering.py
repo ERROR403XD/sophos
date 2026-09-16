@@ -54,3 +54,32 @@ def cluster_embeddings(embs: np.ndarray, threshold: float = 0.68,
     for i, lb in enumerate(labels):
         groups.setdefault(lb, []).append(i)
     return [sorted(g) for g in groups.values()]
+
+
+def merge_groups(embs: np.ndarray, groups: list[list[int]], threshold: float = 0.78,
+                 max_rounds: int = 10) -> list[list[int]]:
+    """聚类后合并 pass（R1/P3，ADR-014）：组间 mean_embedding 余弦 ≥ threshold 的组合并。
+
+    同一人因侧脸/光线碎成多个 identity 的兜底。约定：
+    - 只在**组均值级**贪心合并（非样本链式），显著高于聚类阈值（默认 0.78）防过合；
+    - 每轮取相似度最高的一对合并（样本并集），合并后组均值变化 → 重算，迭代至无合并；
+    - 阈值可配（SOPHOS_MERGE_THRESHOLD），过合风险靠人工抽检把关。
+    """
+    merged = [list(g) for g in groups]
+    if len(merged) <= 1:
+        return merged
+    E = np.asarray(embs, dtype=np.float32)
+    for _ in range(max_rounds):
+        means = np.stack([E[g].mean(axis=0) for g in merged])
+        sim = cosine_matrix(means)
+        n = len(merged)
+        best_i, best_j, best_s = -1, -1, threshold
+        for i in range(n):
+            for j in range(i + 1, n):
+                if sim[i, j] > best_s:
+                    best_s, best_i, best_j = float(sim[i, j]), i, j
+        if best_i < 0:
+            break
+        merged[best_i] = merged[best_i] + merged[best_j]
+        del merged[best_j]
+    return [sorted(g) for g in merged]

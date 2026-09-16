@@ -39,6 +39,9 @@ class Video(Base):
     width: Mapped[int | None] = mapped_column(Integer)
     height: Mapped[int | None] = mapped_column(Integer)
     identity_count: Mapped[int | None] = mapped_column(Integer)
+    # R1(P4)：扫描期 ffprobe 探测的编码（h264/hevc/...），决定播放分档；探测失败留空播放期再试
+    vcodec: Mapped[str | None] = mapped_column(Text)
+    acodec: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)
     updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
 
@@ -57,7 +60,11 @@ class Face(Base):
     bbox_y2: Mapped[float | None] = mapped_column(Float)
     det_score: Mapped[float | None] = mapped_column(Float)
     quality_score: Mapped[float | None] = mapped_column(Float)
-    female_prob: Mapped[float | None] = mapped_column(Float)
+    female_prob: Mapped[float | None] = mapped_column(Float)  # R1(P1)：降级为样本级记录值，identity 级裁决见 face_identity.female_prob_mean
+    pose_yaw: Mapped[float | None] = mapped_column(Float)    # R1(P2)：5 点启发式姿态（度）；存量行为空 = 不参与偏好
+    pose_pitch: Mapped[float | None] = mapped_column(Float)
+    pose_class: Mapped[str | None] = mapped_column(Text)      # frontal|near|side
+    occlusion_score: Mapped[float | None] = mapped_column(Float)  # R1(P2)：0-1 启发式遮挡提示（下半区低纹理）
     embedding: Mapped[bytes | None] = mapped_column(BLOB)
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)
 
@@ -70,6 +77,9 @@ class FaceIdentity(Base):
     rep_face_id: Mapped[int | None] = mapped_column(Integer)  # 逻辑外键 -> face.id
     mean_embedding: Mapped[bytes | None] = mapped_column(BLOB)
     n_samples: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    female_prob_mean: Mapped[float | None] = mapped_column(Float)  # R1(P1)：组内样本 female_prob 均值（identity 级裁决依据）
+    occluded: Mapped[int] = mapped_column(Integer, default=0)      # R1(P2)：0/1 遮挡标记（库内保留，仅影响训练）
+    occluded_source: Mapped[str | None] = mapped_column(Text)      # auto|manual（manual 覆盖 auto）
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)
     updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
 

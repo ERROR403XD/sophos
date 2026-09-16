@@ -49,6 +49,8 @@ def _item(identity: FaceIdentity, video: Video | None, score: FaceScore | None,
         "rep_thumb": f"/api/thumbs/{identity.id}.jpg",
         "timestamp_sec": timestamp_sec,
         "n_samples": identity.n_samples,
+        "female_prob_mean": identity.female_prob_mean,  # R1(P1)：identity 级性别置信度
+        "occluded": bool(identity.occluded),            # R1(P2)：遮挡标记（auto/manual）
         "base_score": score.base_score if score else None,
         "personalized_score": score.personalized_score if score else None,
         "my_rating": my_rating,
@@ -156,6 +158,28 @@ class RatingIn(BaseModel):
         if v not in ("score", "thumbs"):
             raise ValueError("type must be score|thumbs")
         return v
+
+
+@router.post("/{identity_id}/occlusion")
+def set_occlusion(identity_id: int, body: dict, db: Session = Depends(get_db)) -> dict:
+    """R1(P2)：人工遮挡标记 {occluded: bool}，写 occluded + occluded_source='manual'。
+
+    遮挡面容保留在库内可评分（偏好信号），仅影响个性化训练集
+    （fully-occluded 无干净样本时被 personalizer 剔除——见 pipeline 写库口径）。
+    manual 覆盖 auto。
+    """
+    identity = db.get(FaceIdentity, identity_id)
+    if identity is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "NOT_FOUND", "message": f"face identity {identity_id} not found"})
+    occluded = body.get("occluded")
+    if not isinstance(occluded, bool):
+        raise HTTPException(status_code=400, detail={
+            "code": "INVALID_REQUEST", "message": "occluded must be bool"})
+    identity.occluded = 1 if occluded else 0
+    identity.occluded_source = "manual"
+    db.commit()
+    return {"ok": True, "occluded": bool(identity.occluded)}
 
 
 @router.post("/{identity_id}/rating")

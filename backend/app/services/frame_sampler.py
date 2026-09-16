@@ -30,6 +30,16 @@ def locate_ffmpeg(explicit: str = "") -> Path | None:
     return None
 
 
+def locate_ffprobe() -> Path | None:
+    """定位 ffprobe.exe（R1/P4 播放分档用）：与 locate_ffmpeg 同模式。"""
+    found = shutil.which("ffprobe")
+    if found:
+        return Path(found)
+    for candidate in sorted(PROJECT_ROOT.glob("tools/ffmpeg*/bin/ffprobe.exe")):
+        return candidate
+    return None
+
+
 def sample_frames(video_path: str | Path, out_dir: str | Path,
                   interval_sec: float = 2.0, ffmpeg_exe: str = "") -> list[Path]:
     """按固定秒数间隔抽帧，返回按帧号排序的 jpg 路径列表；失败抛 RuntimeError。"""

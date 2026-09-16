@@ -6,5 +6,5 @@ def test_health(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
-    assert body["version"].startswith("0.6.")
+    assert body["version"].startswith("1.0.")
     assert body["db"] == "ready"

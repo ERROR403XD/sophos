@@ -72,6 +72,15 @@
 ### 3.2 面容库的组织
 - **MVP：面容按"视频内"聚类**，即 `face_identity` 隶属唯一 `video_id`（满足"一个视频形成多张明显区别的面容"）。
 - 跨视频同人合并（全局人物库）列为**扩展项**（见 §6），接口上以 `identity_id` 为评分单元即可平滑支持。
+- **R1 处理顺序（ADR-014，P1/P2/P3）**：
+  ```
+  检测 → 样本级门控（尺寸/截断/质量门/姿态）→ 全部候选样本 embed + 记录 fp/occlusion
+       → Chinese Whispers 聚类 → identity 级性别裁决（组均值 ≥0.60，单样本 0.65）
+       → 合并 pass（组间余弦 ≥0.78，防同人碎裂）→ 样本修剪（top-16 干净→正面→高质量）
+       → rep 优选（干净 > frontal > near > side，同级比 quality）→ 入库
+  ```
+  样本级管"这张脸能不能作为证据"，identity 级管"这个人算不算女性/是否带遮挡"；
+  `mean_embedding` 只用干净样本（遮挡特征隔离），全遮挡 identity 置空并剔出训练。
 
 ### 3.3 评分与滚动更新触发点
 `video_score` / `face_score` 的更新时机：
@@ -84,9 +93,21 @@
 - `video.final_score = personalized_final`（存在且模型已启用）否则 `base_final`。
 - `*_final = mean(top-K identity 分数)`，K 默认 3；参与聚会的 identity 需满足：样本数 ≥ 2 或代表帧质量分 ≥ 阈值（过滤路人/误检，可配）。
 
-### 3.5 播放策略
-- MVP：`GET /api/videos/{id}/stream` 对 mp4/webm/m4v/h264-mov 用 Starlette `FileResponse`（内置 Range 支持，需 ≥0.38）直接流式返回**源文件**（只读源路径）。
-- mkv/avi/rmvb 等浏览器不支持的格式：MVP 在 UI 上标记"不支持在线播放"；M7 评估 ffmpeg 现场转 fMP4/HLS。
+### 3.5 播放策略（R1 三档，ADR-015）
+- **扫描期**：ffprobe 探测 vcodec/acodec 入库（失败留空，播放期再试）。
+- **播放期** `GET /api/videos/{id}/stream` 按编码能力自动分档（响应头 `X-Sophos-Stream-Mode`）：
+
+| 档位 | 条件 | 实现 | 体验 |
+|---|---|---|---|
+| direct | mp4/m4v/webm/mov 且 h264/vp9 + aac/opus（探测失败乐观直出） | `FileResponse`（真 Range 206，可拖动） | 最佳 |
+| remux | 容器不兼容（mkv/avi/ts…）但 h264 + aac/无音轨 | `ffmpeg -c copy` → fMP4 管道 | 秒开，CPU≈0 |
+| transcode | 其余编码（hevc/mpeg4/…） | libx264 veryfast crf23 + aac → fMP4 管道 | 启动延迟数秒，CPU 高 |
+
+- remux/transcode 走 `StreamingResponse`（fMP4 分段，浏览器渐进 seek，无 HTTP Range）；
+  `-map 0:v:0 -map 0:a:0?` 只取首视频流+可选首音频（mkv 字幕轨会致 mp4 mux 失败）；
+  **客户端断开时终止 ffmpeg 子进程**（生成器 close → finally kill）；并发受
+  `SOPHOS_TRANSCODE_MAX_CONCURRENCY`（默认 1）限流；`SOPHOS_TRANSCODE_ENABLED=false` 回退 415。
+- 已知限制：重封装无真 Range，超长视频拖动体验一般（fMP4 分段缓解）；转码缓存列为后续可选。
 
 ### 3.6 训练闭环（M6）——绝对评分分支
 - 训练数据：identity 级样本（代表帧 embedding + base_score + quality）为 X；标签统一映射 0-100（1-10 打分 → `(v-1)/9*100`；好评→100 / 差评→10；具体映射 M6 定稿，见 DECISIONS ADR-008）。

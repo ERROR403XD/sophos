@@ -33,6 +33,7 @@ job / kv_setting：独立表
 | status_msg | TEXT | 失败原因等 |
 | duration_sec / width / height | REAL / INT / INT | ffprobe 探测（M3，失败可空） |
 | identity_count | INTEGER | 冗余：面容数 |
+| vcodec / acodec | TEXT | R1(P4)：扫描期 ffprobe 探测的编码（h264/hevc/ac3…），播放分档依据；失败留空播放期再试 |
 | created_at / updated_at | TEXT | |
 
 索引：`path` 唯一；`(status)`；`(dir_path)`。
@@ -49,8 +50,11 @@ job / kv_setting：独立表
 | thumb_path | TEXT | 对齐后人脸缩略图（样本级，M3 可只存 identity 级） |
 | bbox_x1 / y1 / x2 / y2 | REAL | 原帧坐标 |
 | det_score | REAL | 检测置信度 |
-| quality_score | REAL | 清晰度+尺寸综合 0-1 |
-| female_prob | REAL | genderage 女性概率 |
+| quality_score | REAL | 清晰度+尺寸综合 0-1（R1 起作真实准入门：<min_quality 丢弃） |
+| female_prob | REAL | genderage 女性概率（R1 起仅为样本级记录值，准入裁决在 identity 级） |
+| pose_yaw / pose_pitch | REAL | R1(P2)：5 点启发式姿态角（度，低头为正）；存量行为空=不参与偏好 |
+| pose_class | TEXT | R1(P2)：frontal(\|yaw\|≤15) / near(≤45) / side(≤80) |
+| occlusion_score | REAL | R1(P2)：遮挡提示 0-1（下半区低纹理启发式；≥0.6 视为疑似遮挡，不自动剔除） |
 | embedding | BLOB | 512 维 float32（MobileFaceNet，对齐 112×112） |
 | identity_id | FK → face_identity, NULLABLE | 聚类归属 |
 | created_at | TEXT | |
@@ -63,12 +67,22 @@ job / kv_setting：独立表
 |---|---|---|
 | id | INTEGER PK | |
 | video_id | FK → video, CASCADE | MVP：面容隶属单一视频（跨视频合并为扩展项） |
-| rep_face_id | FK → face | 代表帧（该 identity 内质量最高样本） |
-| mean_embedding | BLOB | 组内 embedding 均值（训练特征用） |
-| n_samples | INTEGER | 组内样本数（≥2 才算稳定面容，可配） |
+| rep_face_id | FK → face | 代表帧（R1 起按 干净>姿态正面>质量 优选，非单纯质量最高） |
+| mean_embedding | BLOB | 干净样本（occlusion_score<0.6）top-N 均值（训练特征用）；**全遮挡 identity 为空**=剔出训练集 |
+| n_samples | INTEGER | 组内样本数（全量，含被修剪样本；≥2 才算稳定面容，可配） |
+| female_prob_mean | REAL | R1(P1)：组内样本 female_prob 均值（identity 级女性裁决依据，≥0.60 保留） |
+| occluded | INTEGER DEFAULT 0 | R1(P2)：遮挡标记（库内保留可评分，仅影响训练；manual 覆盖 auto） |
+| occluded_source | TEXT | auto（处理期多数样本疑似遮挡）/ manual（评分页人工切换） |
 | created_at / updated_at | TEXT | |
 
 索引：`(video_id)`。
+
+#### 2.3.1 轻量迁移（R1）
+
+项目无 alembic：`app/db/migrations.py::run_migrations` 按 `PRAGMA table_info`
+检查缺列 → `ALTER TABLE ADD COLUMN`（全部可空/带默认），`init_engine` 末尾调用，幂等。
+存量行为空时按旧行为兜底（occluded 空=0、pose_class 空=不参与偏好）；
+升级部署建议对已有视频全量重处理以补齐新字段（有评分的视频仍受既有保护逻辑约束）。
 
 ### 2.4 face_score — 面容分数（滚动更新，每 identity 一行）
 

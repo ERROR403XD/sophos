@@ -24,4 +24,13 @@ services:
       SOPHOS_WORK_DIRS: '["/videos"]'          # 首次初始化默认工作目录（容器内路径）
       SOPHOS_SAMPLE_INTERVAL_SEC: "2"
       SOPHOS_AUTO_TRAIN_EVERY: "30"
+      # ---- R1（v1.0.1）可调项（默认值见 backend/app/config.py，按需取消注释）----
+      # SOPHOS_MIN_QUALITY: "0.15"              # 质量门：暗场景误杀多可调低
+      # SOPHOS_MAX_YAW_DEG: "80"                # 姿态剔除阈值
+      # SOPHOS_MAX_PITCH_DEG: "40"
+      # SOPHOS_MERGE_THRESHOLD: "0.78"          # 同人合并：嫌碎可调低
+      # SOPHOS_FEMALE_IDENTITY_THRESHOLD: "0.60"
+      # SOPHOS_TRANSCODE_ENABLED: "true"        # mkv/hevc 播放转码开关
+      # SOPHOS_TRANSCODE_PRESET: "veryfast"
+      # SOPHOS_TRANSCODE_MAX_CONCURRENCY: "1"
     restart: unless-stopped

@@ -17,8 +17,17 @@
           个性化 {{ face.personalized_score }}
         </el-tag>
         <el-tag type="info" effect="plain">{{ face.n_samples }} 帧</el-tag>
+        <el-tag v-if="face.female_prob_mean != null" type="info" effect="plain">
+          女性 {{ Math.round(face.female_prob_mean * 100) }}%
+        </el-tag>
         <el-tag effect="plain">{{ face.video_filename }} @ {{ fmtTime(face.timestamp_sec) }}</el-tag>
         <el-tag v-if="face.my_rating" type="success" effect="plain">已评: {{ face.my_rating }}</el-tag>
+        <div style="margin-top:8px; display:flex; justify-content:center; align-items:center; gap:8px">
+          <span style="color:#909399; font-size:12px">遮挡（面具等）标记：</span>
+          <el-switch v-model="face.occluded" size="small"
+                     active-text="有遮挡" inactive-text="无"
+                     @change="toggleOcclusion" />
+        </div>
       </div>
 
       <div style="margin:18px 0 8px; color:#909399">1-10 打分</div>
@@ -73,6 +82,16 @@ async function rate(type, value) {
     queue.value.shift()
     if (!queue.value.length) await load()
   } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
+
+// R1(P2)：遮挡人工标记（manual 覆盖 auto）。遮挡面容保留可评分，仅影响训练隔离
+async function toggleOcclusion(val) {
+  try {
+    await api.post(`/faces/${face.value.id}/occlusion`, { occluded: !!val })
+  } catch (e) {
+    face.value.occluded = !val  // 回滚 UI
     ElMessage.error(errText(e))
   }
 }

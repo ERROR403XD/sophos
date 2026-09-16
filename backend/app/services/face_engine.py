@@ -1,9 +1,13 @@
-"""人脸引擎：ONNX 推理统一封装（M3 实现）。
+"""人脸引擎：ONNX 推理统一封装（M3 实现；R1 调整面容准入，ADR-014）。
 
-流水线（docs/ARCHITECTURE.md §1、ADR-004/005）：
-  检测(SCRFD det_500m/det_10g) → 5 点对齐 112×112（ArcFace 标准参考点）
-  → genderage 性别过滤（gender 0=女 1=男，female_prob >= SOPHOS_FEMALE_THRESHOLD 才保留）
-  → 质量过滤（bbox >= SOPHOS_MIN_FACE_SIZE 且拉普拉斯清晰度）
+流水线（docs/ARCHITECTURE.md §1、ADR-004/005/014）：
+  检测(SCRFD det_500m/det_10g)
+  → 样本级门控：尺寸(min_face) / 截断(出画>20%边长剔除) / 质量(拉普拉斯×尺寸≥min_quality)
+    / 姿态(5 点启发式 yaw/pitch，只剔极端角度)
+  → 5 点对齐 112×112（ArcFace 标准参考点）
+  → genderage 记录 female_prob（**不再做样本级过滤**——P1 根因；
+    女性裁决改为聚类后 identity 级投票，见 pipeline._gender_filter）
+  → 遮挡提示 occlusion_score（下半区低纹理启发式，仅记录不剔除，P2）
   → MobileFaceNet(w600k_mbf) 512 维 embedding（L2 归一化）
 
 约定：
@@ -12,9 +16,12 @@
   单元测试可用"假引擎"（固定输出）隔离 ONNX 依赖
 - SCRFD 解码：9 输出（3 stride × [score, bbox, kps]），anchor center ± dist×stride，
   NMS IoU 0.4 —— 与 insightface 官方 scrfd 后处理一致
+- 姿态为启发式（±10° 量级精度），阈值放宽只剔极端；
+  定标工具 scripts/probe_pose.py（真实片源人工核对）
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import cv2
@@ -41,7 +48,11 @@ class Detection:
 
 @dataclass
 class FaceSample:
-    """通过性别+质量过滤后的可入库样本。"""
+    """通过样本级门控（尺寸/截断/质量/姿态）后的候选样本。
+
+    R1(ADR-014)：性别不再做样本级过滤，female_prob 仅为记录值
+    （identity 级裁决在聚类后进行）；occlusion_score 仅为提示值。
+    """
     bbox: tuple[float, float, float, float]
     det_score: float
     quality_score: float
@@ -49,6 +60,10 @@ class FaceSample:
     timestamp_sec: float
     aligned: np.ndarray  # 112×112 BGR
     embedding: np.ndarray  # (512,) float32, L2 norm
+    pose_yaw: float | None = None    # 度（右偏为正，仅审计/偏好排序用）
+    pose_pitch: float | None = None  # 度（低头为正）
+    pose_class: str | None = None    # frontal | near | side
+    occlusion_score: float | None = None  # 0-1，≥0.6 视为疑似遮挡
     base_score: float | None = None  # M4：流水线注入的颜值分（0-100）
 
 
@@ -177,6 +192,101 @@ def quality_score(img_bgr: np.ndarray, bbox: tuple[float, float, float, float]) 
     return float(round(sharp * size_factor, 4))
 
 
+# ---------------- R1(P2)：截断 / 姿态 / 遮挡启发式 ----------------
+
+def is_truncated(bbox: tuple[float, float, float, float],
+                 frame_w: int, frame_h: int, ratio: float = 0.2) -> bool:
+    """bbox 任一边出画超过自身边长 ratio（默认 20%）→ 不完整人脸，剔除。"""
+    x1, y1, x2, y2 = bbox
+    w_box, h_box = x2 - x1, y2 - y1
+    over_l = max(0.0, -x1)
+    over_r = max(0.0, x2 - frame_w)
+    over_t = max(0.0, -y1)
+    over_b = max(0.0, y2 - frame_h)
+    return (over_l > ratio * w_box or over_r > ratio * w_box
+            or over_t > ratio * h_box or over_b > ratio * h_box)
+
+
+# yaw 经验放大系数：asym=(dL-dR)/(dL+dR) → yaw=arcsin(asym)×AMP。
+# 依据：正脸 asym≈±0.1、3/4 侧≈0.5、近全侧≈0.85；×1.5 后分别 ≈9°/45°/87°，
+# 与肉眼角度量级吻合（scripts/probe_pose.py 真实片源定标可调）。
+YAW_AMP = 1.5
+
+# 简化 3D 面部模型反解 pitch 的形状参数（相对 eye→nose 垂直距 h1）：
+# 鼻尖前凸 a·h1、嘴相对鼻的深度差 b·h1；r(φ)=(C·cosφ+b·sinφ)/(cosφ−a·sinφ) 单调增。
+_PITCH_A, _PITCH_B = 0.6, 0.3
+# ArcFace 模板标准比例 (nose→mouth 垂直距)/(eye_center→nose 垂直距) ≈ 1.02
+PITCH_STD_RATIO = (((92.2041 + 92.3655) / 2) - 71.7366) / (71.7366 - ((51.6963 + 51.5014) / 2))
+
+
+def estimate_pose(kps: np.ndarray) -> tuple[float, float, str]:
+    """5 点启发式姿态估计（原图坐标）：返回 (yaw_deg, pitch_deg, pose_class)。
+
+    yaw：dL=|nose.x−le.x|、dR=|re.x−nose.x|，asym=(dL−dR)/(dL+dR)，arcsin×经验放大。
+    pitch：r=(nose→mouth 垂直距)/(eye_center→nose 垂直距) 与 ArcFace 标准比例的偏差，
+    按简化 3D 模型二分反解。**低头为正**：低头使下颌远离镜头、投影鼻→嘴距被压缩
+    （r < 标准比例）→ 反解角取负号后为正（真实片源 probe_pose.py 目检定标）。
+    pose_class：frontal |yaw|≤15、near ≤45、side 其余。
+    精度 ±10° 量级，只用于剔除极端角度（阈值放宽，见 SOPHOS_MAX_YAW/PITCH_DEG）。
+    """
+    le, re, nose, ml, mr = (np.asarray(p, dtype=np.float64) for p in kps[:5])
+    # ---- yaw ----
+    dL = abs(nose[0] - le[0])
+    dR = abs(re[0] - nose[0])
+    asym = (dL - dR) / max(1e-6, dL + dR)
+    yaw = math.degrees(math.asin(np.clip(asym, -1.0, 1.0))) * YAW_AMP
+    # ---- pitch ----
+    eye_y = (le[1] + re[1]) / 2.0
+    mouth_y = (ml[1] + mr[1]) / 2.0
+    den = nose[1] - eye_y
+    pitch = 0.0
+    if abs(den) > 1e-3 and mouth_y > nose[1] > eye_y:
+        r = (mouth_y - nose[1]) / den
+        lo, hi = -55.0, 55.0  # 模型分母在 ±59° 外变号，够覆盖 40° 剔除阈值
+
+        def _r(phi_deg: float) -> float:
+            phi = math.radians(phi_deg)
+            c, s = math.cos(phi), math.sin(phi)
+            return (PITCH_STD_RATIO * c + _PITCH_B * s) / max(1e-6, c - _PITCH_A * s)
+
+        if r <= _r(lo):
+            pitch = lo
+        elif r >= _r(hi):
+            pitch = hi
+        else:
+            for _ in range(40):  # 二分：r(φ) 单调增
+                mid = (lo + hi) / 2.0
+                if _r(mid) < r:
+                    lo = mid
+                else:
+                    hi = mid
+            pitch = (lo + hi) / 2.0
+    a = abs(yaw)
+    pose_class = "frontal" if a <= 15 else ("near" if a <= 45 else "side")
+    return round(yaw, 2), round(-pitch, 2), pose_class  # 取负：低头（r 小）为正
+
+
+def occlusion_score(aligned: np.ndarray) -> float:
+    """遮挡启发式 0-1：对齐 112 图下半区（嘴/下巴）相对眼部带的纹理缺失程度。
+
+    口罩/面罩等会使 y∈[64,112] 的灰度方差与边缘密度显著低于 y∈[36,64]（眼部带，
+    天然含睫毛/眉毛高纹理）。比值 r≥0.55 视为正常（0 分），≤0.15 视为强遮挡（1 分），
+    线性过渡。仅作提示：不剔除任何样本（库内保留语义，ADR-014 遮挡三规则）。
+    """
+    gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    upper = gray[36:64]
+    lower = gray[64:112]
+    var_u, var_l = float(upper.var()), float(lower.var())
+    lap_u = float(np.abs(cv2.Laplacian(upper, cv2.CV_32F)).mean())
+    lap_l = float(np.abs(cv2.Laplacian(lower, cv2.CV_32F)).mean())
+
+    def _deficit(ratio: float) -> float:
+        return float(np.clip((0.55 - ratio) / 0.40, 0.0, 1.0))
+
+    s = 0.5 * _deficit(var_l / max(1e-6, var_u)) + 0.5 * _deficit(lap_l / max(1e-6, lap_u))
+    return round(s, 4)
+
+
 class FaceEngine:
     """三模型组合引擎：检测 → 对齐 → 性别 → 特征。"""
 
@@ -226,26 +336,39 @@ class FaceEngine:
         vec = np.asarray(out).reshape(-1).astype(np.float32)
         return vec / max(1e-9, float(np.linalg.norm(vec)))
 
-    # ---- 组合流水线：单帧 → 女性样本 ----
+    # ---- 组合流水线：单帧 → 候选样本（性别裁决上移至 identity 级，R1/ADR-014）----
     def process_frame(self, img_bgr: np.ndarray, timestamp_sec: float = 0.0,
                       det_thresh: float = 0.5, min_face: int = 64,
-                      female_threshold: float = 0.5) -> list[FaceSample]:
+                      min_quality: float = 0.15,
+                      max_yaw_deg: float = 80.0, max_pitch_deg: float = 40.0
+                      ) -> list[FaceSample]:
+        """单帧 → 通过样本级门控的候选样本（男女都保留，供聚类后 identity 级裁决）。
+
+        门控顺序（先廉价后昂贵）：尺寸 → 截断 → 质量 → 姿态 → 对齐+推理。
+        female_prob / occlusion_score 只记录不裁决（P1/P2）。
+        """
+        frame_h, frame_w = img_bgr.shape[:2]
         samples: list[FaceSample] = []
         for det in self.detect(img_bgr, det_thresh=det_thresh):
             x1, y1, x2, y2 = det.bbox
             if min(x2 - x1, y2 - y1) < min_face:
                 continue
-            aligned = align_face(img_bgr, det.kps)
-            fp = self.female_prob(aligned)
-            if fp < female_threshold:
+            if is_truncated(det.bbox, frame_w, frame_h):
                 continue
             q = quality_score(img_bgr, det.bbox)
-            if q <= 0.0:
+            if q < min_quality:
                 continue
+            yaw, pitch, pose_class = estimate_pose(det.kps)
+            if abs(yaw) > max_yaw_deg or abs(pitch) > max_pitch_deg:
+                continue
+            aligned = align_face(img_bgr, det.kps)
             samples.append(FaceSample(
                 bbox=det.bbox, det_score=det.det_score, quality_score=q,
-                female_prob=fp, timestamp_sec=timestamp_sec,
-                aligned=aligned, embedding=self.embed(aligned)))
+                female_prob=self.female_prob(aligned),
+                timestamp_sec=timestamp_sec,
+                aligned=aligned, embedding=self.embed(aligned),
+                pose_yaw=yaw, pose_pitch=pitch, pose_class=pose_class,
+                occlusion_score=occlusion_score(aligned)))
         return samples
 
 

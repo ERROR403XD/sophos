@@ -72,10 +72,14 @@ def test_female_prob_lena(engine, lena):
 
 def test_process_frame_pipeline(engine, lena):
     samples = engine.process_frame(lena, timestamp_sec=0.0, det_thresh=0.5,
-                                   min_face=64, female_threshold=0.5)
+                                   min_face=64, min_quality=0.15)
     assert len(samples) >= 1
     s = samples[0]
     assert s.quality_score > 0
     assert s.embedding.shape == (512,)
     assert s.female_prob > 0.5
     assert s.aligned.shape == (112, 112, 3)
+    # R1(P2)：姿态与遮挡提示字段随样本落库
+    assert s.pose_class in ("frontal", "near", "side")
+    assert s.pose_yaw is not None and s.pose_pitch is not None
+    assert 0.0 <= s.occlusion_score <= 1.0

@@ -18,6 +18,9 @@
         <img :src="pair[side].rep_thumb" style="width:280px; height:280px; object-fit:cover; border-radius:8px" />
         <div style="margin-top:10px">
           <el-tag type="info" effect="plain">基础分 {{ pair[side].base_score ?? '—' }}</el-tag>
+          <el-tag v-if="pair[side].female_prob_mean != null" type="info" effect="plain">
+            女性 {{ Math.round(pair[side].female_prob_mean * 100) }}%
+          </el-tag>
           <el-tag effect="plain">{{ pair[side].video_filename }}</el-tag>
         </div>
         <div style="margin-top:12px; color:#409eff">点选更好的一张</div>

@@ -5,14 +5,57 @@
 
 ## 当前状态快照
 
-- **最新完成批次**：M7（Docker 部署产物就绪；容器实测被宿主环境阻塞），2026-09-16
-- **下一批次**：无代码批次待做——唯一遗留为"有 Docker 的机器上跑 `docker compose up -d --build` 实机验收"（用户动作，见 M7 交接记录）
-- **版本**：v0.7.0（git tag：v0.5.0 / v0.6.0 / v0.7.0）
-- **项目根**：`X:\Sophos`
+- **最新完成批次**：R1（v1.0.1 修复批次：面容质量与播放体验），2026-09-16，tag `v1.0.1`
+- **下一批次**：用户真实片源人工抽检（PLAN_v1.0.1 §11 验收清单 P1-P5）；若需调阈值/修问题走 v1.0.2；可选后续见 R1 交接记录"下一步入口"
+- **版本**：v0.7.0 → **v1.0.1**（git tag：v0.5.0 / v0.6.0 / v0.7.0 / v1.0.1）
+- **项目根**：`X:\Sophos`（本机工作副本亦见 `D:\Code\Sophos`）；测试片源 `Z:\Sophos_data`（HIMYM S01 全季，1080p x265/AC3 mkv）
 
 ## 当前进行中
 
-无（M1-M7 代码与文档全部收口；等待用户：① Docker 实机验收 → tag v1.0.0；② 真实片源入库后的效果抽检）。
+无进行中开发项。待用户动作：①真实片源人工抽检（验收清单见 docs/PLAN_v1.0.1.md §11）；②Docker 实机验收（M7 遗留，不阻塞）。
+
+---
+
+## 交接记录 — R1（2026-09-16，v1.0.1）
+
+### 完成内容（P1-P5 全部落地，对应 PLAN §9 T1-T9）
+
+- **T1 DB/配置**：`video.vcodec/acodec`、`face.pose_yaw/pose_pitch/pose_class/occlusion_score`、`face_identity.female_prob_mean/occluded/occluded_source` 九个新列；新增 `app/db/migrations.py`（PRAGMA 查缺列 → ALTER ADD，幂等，`init_engine` 末尾调用）；config 新增 8 项（female_identity_threshold=0.60 / min_quality=0.15 / max_yaw=80 / max_pitch=40 / merge_threshold=0.78 / max_samples_per_identity=16 / transcode_enabled / transcode_preset=veryfast / transcode_max_concurrency=1），`.env.example` 已同步
+- **T2 face_engine（ADR-014）**：`process_frame` 去掉性别硬过滤（fp 降级为记录值）；新增 `is_truncated`（出画>20%边长剔除）、`estimate_pose`（5 点启发式：yaw=arcsin(asym)×1.5；pitch=简化 3D 模型二分反解，**低头为正**）、`occlusion_score`（对齐 112 下半区纹理缺失 vs 眼部带）；质量门 `q<0.15` 真实生效；定标脚本 `scripts/probe_pose.py`
+- **T3 pipeline**：顺序改为 聚类→`_gender_filter`（组均值≥0.60，单样本严 0.65 写死）→`merge_groups`（clustering.py 新增，组间余弦≥0.78 贪心合并迭代）→`_persist_groups`（修剪 top-16、rep 优选 干净>frontal>near>side、干净样本 mean_embedding、全遮挡置空+auto 标记、female_prob_mean 落库）
+- **T4 personalizer**：`identity_features` 跳过 mean_embedding 为空的 fully-occluded identity（不进训练、不写个性化分，评分照常展示）
+- **T5 播放三档（ADR-015）**：streamer 重构 `probe_codec/decide_mode/build_ffmpeg_cmd/iter_ffmpeg_pipe`（fMP4 管道；`-map 0:v:0 -map 0:a:0?` 防字幕轨 mux 失败；Semaphore 限流；客户端断开 kill 子进程；stderr 落临时文件防管道阻塞）；scanner 扫描期探测入库（新增/变更时）；stream 端点三档自动选择 + `X-Sophos-Stream-Mode` 头；`frame_sampler.locate_ffprobe` 新增
+- **T6 API**：`GET /api/videos` 增 `library` 参数（dir_path 精确匹配）；新增 `GET /api/videos/libraries`；列表/详情增 `stream_mode`、`dir_path`；`POST /api/faces/{id}/occlusion`（manual 覆盖 auto）；faces 列表项增 `female_prob_mean/occluded`
+- **T7 前端**：视频库页加"库"下拉（workdirs ∪ DB distinct dir_path，可筛选器搜索）+ 播放方式列 + 弹窗模式标签（转码提示"首次加载稍慢"）；评分页加性别置信度小字 + 遮挡切换开关；对比页加性别置信度；`npm run build` 通过
+- **T8 测试**：36 → **67 passed**。新增：`test_pose_heuristics`（7：姿态方向/镜像对称/截断/遮挡合成图/质量门语义）、`test_clustering` 合并 pass 3 项、`test_face_admission`（10：男性组拒绝/女性组保留/单样本严阈值/全遮挡入库+置空/干净样本隔离/rep 优选/top-N 修剪/occlusion 端点/列表字段/personalizer 剔除）、`test_videos_stream` 三档 4 项（真实 ffmpeg 合成 mkv：remux 200+ftyp+头、transcode+探测回写、disabled 415、stream_mode 字段）、`test_videos_api`（3：library 筛选/叠加/libraries 端点）、`test_migrations`（4：旧 schema 补列/幂等/新库零迁移/存量行保留）
+- **T9 文档**：README（特性/架构图/批次表 R1 ✅/技术栈勘误）、ARCHITECTURE §3.2 流水线顺序 + §3.5 三档表、DATA_MODEL（新列 + §2.3.1 迁移机制）、API_DESIGN（§3.3/3.4/3.5）、DECISIONS（ADR-014/015）、`.env.example`、`APP_VERSION=1.0.1`
+
+### 真实片源验证（Z:\Sophos_data，HIMYM S01E01，1080p x265/EAC3）
+
+- **扫描**：22 集全入库；E01 探测 `vcodec=hevc acodec=eac3` → stream_mode=**transcode** ✓
+- **流播放实测**：转码档首字节 ~1.8s，fMP4 `ftyp` 正常，读 256KB 后断开（客户端断开→kill 子进程路径覆盖）；合成 h264+aac mkv 走 remux 档 200+头 ✓
+- **处理（E01，5s 间隔，264 帧抽取）**：61 样本过门控 → 聚类 52 组 → **35 组被 identity 级性别裁决拒绝**（男性角色整组拒绝，样本级 female_prob 全部 ≥0.68 入库组）→ 合并 pass → 17 identity（12 单样本，暗场景人脸小质量 0.15-0.36，属预期；P3"同脸显著减少"待用户多集抽检）
+- **姿态定标（probe_pose.py，90s 间隔 23 脸目检）**：低头 +52°（会剔）、强低头 +37°（保留）、清晰侧脸 |yaw| 55-76°（保留）、全侧 |yaw|>89°（剔除）——**发现并修复 pitch 符号反了**（3D 几何：低头压缩投影鼻嘴距 → 取负号才符合"低头为正"；已目检 4 帧确认）
+- **遮挡**：本集无遮挡素材，occlusion_score 全 ≤0.23（合成图单测覆盖口罩场景 1.0）
+
+### 环境/依赖变化
+
+- 无新依赖（全部 stdlib + 既有 numpy/opencv/onnxruntime）；前端重新 build（dist 已更新）
+
+### 已知问题与未尽事宜
+
+- **质量门副作用**：暗场景（情景剧酒吧）大量人脸 quality<0.15 被拒，女性召回会下降——阈值可调（SOPHOS_MIN_QUALITY），待用户抽检权衡误杀/误放
+- 17 identity 中 12 个单样本：合并阈值 0.78 下暗光侧脸不合并（ADR-014 已知风险，宁可碎片不过合）；用户若嫌碎可降 SOPHOS_MERGE_THRESHOLD 或升 CLUSTER_THRESHOLD
+- 重封装/转码无真 Range（fMP4 分段 seek）；转码 1080p x265 CPU 负载高（veryfast 限流 1 并发）
+- 存量部署升级后旧数据无新字段：migrations 补列 + 建议全量重处理（PLAN §6.2）
+- Docker 实机验收仍为 M7 遗留（不阻塞）
+
+### 下一步入口
+
+1. **用户验收**：WebUI 处理 2-3 集 → 评分页核对"男性误入<5%、模糊/极端角度/半张脸不入库、同脸卡片减少"（PLAN §11）；mkv 播放（hevc 转码档）真机浏览器拖动体验
+2. 阈值微调入口全在 `.env`：MIN_QUALITY / MAX_YAW_DEG / MAX_PITCH_DEG / MERGE_THRESHOLD / FEMALE_IDENTITY_THRESHOLD / TRANSCODE_*（docker-compose.yml 已留注释位）
+3. tag `v1.0.1` 已随批次提交打上（沿 M7 先例）；抽检若需调阈值/修问题 → v1.0.2 修复批次（不回退本 tag）
+4. 后续可选（PLAN §1.3/§4.2 列明本期不做）：det_10g 检测器、轻量性别复核模型、转码缓存、跨视频人物合并（ADR-007 扩展）
 
 ---
 
