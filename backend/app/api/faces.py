@@ -108,6 +108,25 @@ def get_pair(strategy: str = "similar", db: Session = Depends(get_db)) -> dict:
             "b": _item(*by_id[b], timestamp_sec=stamps.get(by_id[b][0].rep_face_id))}
 
 
+def _maybe_autotrain(db: Session) -> None:
+    """ADR-008 自动触发：累计评分+对比数达到门槛且恰为 auto_train_every 整数倍时，
+    自动提交训练任务（不自动启用版本）。"""
+    from sqlalchemy import func
+
+    from app.config import settings
+    from app.db.models import PairComparison
+    from app.services.jobs import has_active_job, submit_job
+    from app.services.personalizer import MIN_TOTAL_SAMPLES
+
+    n_rating = db.execute(select(func.count()).select_from(UserRating)).scalar_one()
+    n_pair = db.execute(select(func.count()).select_from(PairComparison)).scalar_one()
+    total = n_rating + n_pair
+    if (total >= MIN_TOTAL_SAMPLES and settings.auto_train_every > 0
+            and total % settings.auto_train_every == 0
+            and not has_active_job(db, "train")):
+        submit_job(db, "train")
+
+
 @router.post("/pair/compare", status_code=200)
 def compare_pair(body: dict, db: Session = Depends(get_db)) -> dict:
     """记录对比结果 {winner_id, loser_id}。"""
@@ -123,6 +142,7 @@ def compare_pair(body: dict, db: Session = Depends(get_db)) -> dict:
             "code": "NOT_FOUND", "message": "face identity not found"})
     db.add(PairComparison(winner_identity_id=winner_id, loser_identity_id=loser_id))
     db.commit()
+    _maybe_autotrain(db)
     return {"ok": True}
 
 
@@ -160,6 +180,7 @@ def rate_face(identity_id: int, body: RatingIn, db: Session = Depends(get_db)) -
         value = str(body.value)
     db.add(UserRating(identity_id=identity_id, rating_type=body.type, rating_value=value))
     db.commit()
+    _maybe_autotrain(db)
     return {"ok": True}
 
 

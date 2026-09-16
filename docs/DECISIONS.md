@@ -11,7 +11,7 @@
 | 005 | 性别与特征模型 | 已定 | genderage.onnx（性别/年龄）过滤女性；MobileFaceNet（ArcFace w600k_mbf）512 维 embedding；5 点对齐 112×112 |
 | 006 | 颜值基线模型 | **已定（M4 落地）** | SCUT-FBP5500 预训练 ResNet-18 回归：HF `Gustrd/SCUT-FBP5500-PyTorch-Model`（MIT；源为 Torch7 Caffe 转换权重，键名 group1/group2.fullyconnected 需映射到 torchvision 结构）→ `beauty_scut.onnx`；raw 1-5 分映射 0-100；输入=bbox 外扩 25% 裁剪（非 arcface 对齐图，训练集是整张正脸照）。etrain 源（Google Drive）已失效弃用 |
 | 007 | 人脸聚类 | 已定（MVP） | 视频内余弦阈值聚类（agglomerative/Chinese Whispers），阈值默认 0.68 可配；跨视频合并列为扩展 |
-| 008 | 个性化训练方案 | 方向已定，映射细节**待定（M6 前）** | 先轻量：embedding+base_score 为特征，Ridge/MLP 头（sklearn），版本化+指标门槛；微调 backbone（PyTorch）列为后续可选项。两种评分统一映射 0-100（thumbs 的 up/down 数值映射 M6 定稿）；两两对比分支见 ADR-013 |
+| 008 | 个性化训练方案 | **已定（M6 落地）** | numpy 手写**联合线性打分头**（score(x)=w·x+b，全批 GD）：绝对评分 MSE（score→(v-1)/9·100；**up→100/down→10**）+ pairwise softplus（RankNet/BT 式）+ L2，共用打分头；门槛总样本≥20；版本 v{n}.npz+meta.json；启用是显式动作。原 sklearn Ridge/MLP 计划作废（pairwise 联合需自定义损失；零依赖收益）；非线性/GPU 微调列为后续可选 |
 | 009 | 前端 | 已定 | Vue3 + Vite + Element Plus；构建产物由 FastAPI 静态托管（单容器部署） |
 | 010 | 视频播放 | 已定（MVP） | HTTP Range 直读源文件（mp4/webm/m4v/h264-mov）；不支持的格式 UI 标记；ffmpeg 转码 M7 评估 |
 | 011 | 任务模型 | 已定（MVP） | 进程内单 worker 线程 + job 表（断点续跑）；不引入 celery/redis |

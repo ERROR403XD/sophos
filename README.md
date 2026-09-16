@@ -100,7 +100,7 @@ X:\Sophos\
 | M3 | 人脸引擎：抽帧/检测/性别/特征/聚类/面容库 | ✅ 完成（2026-09-16） |
 | M4 | 基础打分 + 视频综合分（滚动更新） | ✅ 完成（2026-09-16） |
 | M5 | WebUI 第一版（评分页/对比/视频表/播放/任务页） | ✅ 完成（2026-09-16） |
-| M6 | 用户偏好接续训练 | ⬜ 未开始 |
+| M6 | 用户偏好接续训练 | ✅ 完成（2026-09-16） |
 | M7 | Docker 部署与端到端收尾 | ⬜ 未开始 |
 
 详细任务清单、验收标准与风险见 **[docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md)**。
@@ -114,7 +114,7 @@ cd /d X:\Sophos\backend
 :: API 文档: http://127.0.0.1:8000/docs    测试: .venv\Scripts\python.exe -m pytest
 ```
 
-WebUI 四个页签：**评分**（1-10 + 👍👎，自动下一张）、**对比**（A/B 选更好一张）、**视频库**（分数表 + 在线播放）、**任务与设置**（目录管理 + 扫描/处理）。前端开发模式：`cd frontend && set PATH=X:\Sophos\tools\node-v22.23.2-win-x64;%PATH% && npm run dev`（需先 `npm install`）。
+WebUI 五个页签：**评分**（1-10 + 👍👎，自动下一张）、**对比**（A/B 选更好一张）、**视频库**（分数表 + 在线播放）、**训练**（个性化打分器训练/启用/回退）、**任务与设置**（目录管理 + 扫描/处理）。前端开发模式：`cd frontend && set PATH=X:\Sophos\tools\node-v22.23.2-win-x64;%PATH% && npm run dev`（需先 `npm install`）。
 
 本机已预置：ffmpeg（`tools/ffmpeg-*/bin`，自动定位）、模型四件套（`data/models/`：SCRFD+genderage+MobileFaceNet+颜值 ResNet18）、node 便携版。最终部署方式（Docker）将在 M7 落地，规划见 [docker/README.md](docker/README.md)。
 

@@ -232,7 +232,10 @@ def process_handler(session: Session, job: Job, params: dict) -> None:
 
 
 def train_handler(session: Session, job: Job, params: dict) -> None:
-    raise RuntimeError("train 未实现（M6 批次落地，见 docs/DEVELOPMENT_PLAN.md）")
+    from app.services import personalizer
+
+    meta = personalizer.train(session, settings.final_models_dir())
+    job.result = json.dumps(meta, ensure_ascii=False)
 
 
 def register_all() -> None:

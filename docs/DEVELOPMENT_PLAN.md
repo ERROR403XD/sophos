@@ -12,7 +12,7 @@
 | M3 | 人脸引擎：抽帧 / 检测 / 性别 / 特征 / 聚类 / 面容库 | ✅ | 2026-09-16 |
 | M4 | 基础打分 + 视频综合分（滚动更新） | ✅ | 2026-09-16 |
 | M5 | WebUI 第一版 | ✅ | 2026-09-16 |
-| M6 | 用户偏好接续训练 | ⬜ | |
+| M6 | 用户偏好接续训练 | ✅ | 2026-09-16 |
 | M7 | Docker 部署与端到端收尾 | ⬜ | |
 
 版本号约定：M1→v0.1.x，M2→v0.2.x … M7→v1.0.0。
@@ -80,16 +80,18 @@
 
 **验收说明**：浏览器全流程走通——目录→扫描→处理→评分→视频表→在线播放 ✓（单人对比的成对交互由 API 测试覆盖，多人真实片源场景待用户入库复核）。
 
-## M6 — 用户偏好接续训练 ⬜
+## M6 — 用户偏好接续训练 ✅（2026-09-16）
 
-- [ ] `personalizer.py`：训练数据构建（identity 级，评分映射规则定稿见 ADR-008）、Ridge/MLP 训练、holdout 指标（MAE/R²）、版本化存储与"启用/回滚"
-- [ ] pairwise 分支：pair_comparison 参与联合训练（pairwise logistic + 绝对评分回归，可加权；ADR-013）
-- [ ] 触发机制：手动按钮 + 每新增 N 条评分自动（默认 30）；启用后批量重算 personalized_score 与 video_score（滚动更新）
-- [ ] API：train-start / status / versions / activate
-- [ ] WebUI 训练页：样本量、指标、历史版本、启用
-- [ ] `tests/`：小样本训练冒烟、启用/回滚后分数重算正确性
+- [x] `personalizer.py`：**方案定稿偏离说明**——原计划 sklearn Ridge/MLP，因 pairwise 联合训练需自定义损失（共用打分头，ADR-008/013），改为 **numpy 全批梯度下降线性头** `score(x)=w·x+b`：损失 = w_abs·MSE(绝对) + w_pair·softplus(-y·Δs)（RankNet/Bradley-Terry 式）+ L2；特征 = [mean_embedding, base/100, rep_quality]；标签映射定稿：score→(v-1)/9·100，**up→100 / down→10**；同一 identity 取最新评分（跨 type）；零新增依赖
+- [x] 版本化：`data/models/personalizer/v{n}.npz + meta.json`（n_abs/n_pair/mae/r2/pair_acc）；门槛：总样本 ≥20；启用是显式动作（activate）
+- [x] 触发：手动按钮 + 每新增 30 条评分/对比自动提交训练 job（`_maybe_autotrain`，不自动启用）
+- [x] 启用后：批量写 `face_score.personalized_score` + `aggregator.recompute_all` 滚动更新；deactivate 回退基础分
+- [x] API：train-start（409 防重）/ status / versions / activate / deactivate
+- [x] WebUI 训练页：训练按钮、启用状态、版本表（指标/时间/启用操作）、停用
+- [x] `tests/`：样本不足拒绝、合成数据训练（pair_acc≥0.75、好差组拉开>20 分）、启用→视频分切换个性化、回退→回退基础分、API 全流程——**36 passed**
+- [x] 实环境闭环：4 个视频 → 2 评分 + 18 对比 → 训练 v1 → 启用 → 视频表 personalized_final 生效（退化数据指标差属预期：同脸矛盾标签；合成信号数据已证指标正常）
 
-**验收标准**：累计 ~200 条评分后训练出的个性化模型使"用户偏好的面容"排名整体上移（指标达标），UI 中分数可见变化。
+**验收说明**：pytest 36 passed；真实 UI 训练页渲染与启用状态验证通过。**剩余项**：真实片源下"用户偏好评级排名上移"的主观验收，随用户数据积累观察。
 
 ## M7 — Docker 部署与收尾 ⬜
 

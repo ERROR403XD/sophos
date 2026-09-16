@@ -14,7 +14,8 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import APP_VERSION
-from app.api import faces, health, jobs as jobs_api, process, ratings, scan, videos, workdirs
+from app.api import (faces, health, jobs as jobs_api, process, ratings, scan,
+                     train, videos, workdirs)
 from app.config import settings
 from app.db import session as db_session_mod
 from app.db.session import init_engine
@@ -56,7 +57,8 @@ async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse
 
 
 for _router in (health.router, workdirs.router, scan.router, process.router,
-                jobs_api.router, videos.router, faces.router, ratings.router):
+                jobs_api.router, videos.router, faces.router, ratings.router,
+                train.router):
     app.include_router(_router, prefix="/api")
 
 thumbs_dir = Path(settings.data_dir) / "thumbs"

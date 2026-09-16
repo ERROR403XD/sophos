@@ -5,14 +5,48 @@
 
 ## 当前状态快照
 
-- **最新完成批次**：M5（WebUI 第一版），2026-09-16
-- **下一批次**：M6（用户偏好接续训练），入口指引见下方 M5 交接记录
-- **版本**：v0.5.0
+- **最新完成批次**：M6（用户偏好接续训练），2026-09-16
+- **下一批次**：M7（Docker 部署与端到端收尾），入口指引见下方 M6 交接记录
+- **版本**：v0.6.0（git 已管理，tag v0.5.0 起步）
 - **项目根**：`X:\Sophos`
 
 ## 当前进行中
 
-无（M5 已收口，等待 M6 开工）。
+无（M6 已收口，等待 M7 开工）。
+
+---
+
+## 交接记录 — M6（2026-09-16）
+
+### 完成内容
+- **git 版本管理落地**：MinGit 2.55.0 便携版至 `tools/cmd/git.exe`（winget 不可用的替代）；`git init` + 全局 `safe.directory`（SMB 网络盘必须）+ `core.autocrlf=false`；基线提交 `a2fe155` + tag `v0.5.0`
+- **personalizer 定稿（偏离原计划，已回写 ADR-008/013）**：不引入 sklearn，numpy 手写联合线性打分头——
+  - 特征 [mean_embedding(512), base/100, rep_quality]；标签：score→(v-1)/9·100、**up→100/down→10**（ADR-008 定稿）、pair y=±1
+  - 损失 = w_abs·MSE + w_pair·softplus(-y·(s_i-s_j))（RankNet/BT）+ L2；全批 GD 1500 轮 CPU 毫秒级
+  - 门槛：总样本（abs+pair）≥20 拒训（NotEnoughSamples）；版本 `v{n}.npz + meta.json`（n_abs/n_pair/mae/r2/pair_acc）
+- **滚动更新闭环**：activate → apply（全 identity 写 personalized_score）→ kv.active_pers_model → `aggregator.recompute_all`（视频表切换个性化分）；deactivate → 清个性化分回退 base_final
+- **API**：`POST /api/train/start`（409 防重）/ `GET /api/train/status|versions` / `POST /api/train/activate/{v}` / `POST /api/train/deactivate`；train_handler 接入 job（结果=指标 meta）
+- **自动触发**：每次评分/对比提交后检查总数 ≥20 且为 `SOPHOS_AUTO_TRAIN_EVERY`(30) 整数倍 → 自动提交训练 job（**不自动启用**）
+- **WebUI 训练页**：训练按钮（带轮询）、启用状态标签、版本表（n_abs/n_pair/MAE/R²/pair_acc/时间/启用）、停用按钮
+- requirements.txt 定稿：sklearn/joblib 不引入（注释说明）
+
+### 测试与验证结果
+- `python -m pytest`：**36 passed**（新增：样本不足拒绝、合成数据训练 pair_acc≥0.75 且好/差组个性化分差>20、启用→视频分切换、回退→基础分、train API 全流程）
+- 实环境闭环（8030 端口实测）：4 视频 → 2 评分 + 18 对比 → train job done → activate v1 → 4 视频重算 → face 个性化分 47.94 落库 → 训练页 UI 渲染启用状态
+- 已知现象（非 bug）：退化数据（同脸翻转、矛盾标签）指标 pair_acc=0/mae=50 属预期；有信号数据指标正常（见 pytest）
+
+### 已知问题与未尽事宜
+- "累计 ~200 条评分后排名上移"的主观验收需真实用户数据（计划项保留，随使用观察）
+- 线性头为 MVP；非线性（MLP/GPU 微调）列为可选后续
+- 训练页在"训练中"没有进度条（训练本身毫秒级，影响小）
+
+### 下一步入口（M7 开工指引）
+1. `docker/Dockerfile`：多阶段——node 阶段 `npm run build`；python 阶段 `python:3.12-slim` + `apt ffmpeg` + requirements + `frontend/dist` 拷贝；**模型文件走卷挂载**（`data/models/`），不打进镜像（许可+体积）
+2. `docker/docker-compose.yml`：`/videos:ro`、`./data:/app/data`、`SOPHOS_WORK_DIRS`；注意 Windows 宿主路径映射后 `video.path` 一致性（DB 存容器内路径）
+3. `.env.example`（SOPHOS_ 前缀全字段）
+4. 端到端验收：`docker compose up -d` → WebUI 全流程（需本机 Docker 可用性确认，未验证）
+5. README 定稿（一键 compose）+ 备份说明（`VACUUM INTO`）+ mkv 转码播放评估结论回写 ARCHITECTURE §3.5
+6. 收口：pytest 全绿 + 容器内验收 + 三份文档回写 + git tag v1.0.0
 
 ---
 
