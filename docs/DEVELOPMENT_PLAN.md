@@ -13,7 +13,7 @@
 | M4 | 基础打分 + 视频综合分（滚动更新） | ✅ | 2026-09-16 |
 | M5 | WebUI 第一版 | ✅ | 2026-09-16 |
 | M6 | 用户偏好接续训练 | ✅ | 2026-09-16 |
-| M7 | Docker 部署与端到端收尾 | ⬜ | |
+| M7 | Docker 部署与端到端收尾 | 🚧 产物就绪，容器实测待宿主 Docker | 2026-09-16 |
 
 版本号约定：M1→v0.1.x，M2→v0.2.x … M7→v1.0.0。
 
@@ -93,15 +93,16 @@
 
 **验收说明**：pytest 36 passed；真实 UI 训练页渲染与启用状态验证通过。**剩余项**：真实片源下"用户偏好评级排名上移"的主观验收，随用户数据积累观察。
 
-## M7 — Docker 部署与收尾 ⬜
+## M7 — Docker 部署与收尾 🚧（产物就绪，容器实测待宿主 Docker）
 
-- [ ] `docker/Dockerfile`：python 基础镜像 + ffmpeg + 依赖；多阶段构建前端；模型层缓存
-- [ ] `docker/docker-compose.yml`：`/videos:ro` 与 `./data` 卷；环境变量示例 `.env.example`
-- [ ] 首次启动引导：模型下载脚本、工作目录配置
-- [ ] 端到端验收：容器内完成 M5 全流程
-- [ ] README 定稿（快速开始改为一键 compose）；数据库备份说明；（可选）mkv/avi 转码播放评估结论回写 ARCHITECTURE §3.5
+- [x] `Dockerfile`（根目录）：多阶段（node:22-alpine 构建前端 → python:3.12-slim + apt ffmpeg）；模型不进镜像（体积+许可），卷挂载提供
+- [x] `docker-compose.yml` + `.env.example` + `.dockerignore`：`/videos:ro` 与 `./data` 卷；`SOPHOS_WORK_DIRS=/videos` 容器路径约定（Windows 宿主路径映射说明写入 docker/README）
+- [x] `scripts/backup_db.py`：VACUUM INTO 在线备份（本机实测通过）
+- [x] `docker/README.md` 部署指南定稿；README 快速开始改为 Docker 优先
+- [ ] **容器端到端验收**：本机无 Docker（安装属系统级变更，待用户）；在有 Docker 的机器上 `docker compose up -d --build` + 全流程 = M7 完结（tag v1.0.0）
+- [ ] （可选）mkv/avi 转码播放评估（需容器内实测后决定）
 
-**验收标准**：新机器 `docker compose up -d` 后全功能可用。
+**验收说明**：代码与文档产物全部就绪并通过静态审查；唯一未闭环项为容器实机验收（被宿主环境阻塞，非代码问题）。
 
 ---
 

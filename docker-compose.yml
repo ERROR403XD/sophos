@@ -1,0 +1,27 @@
+# Sophos 一键部署（M7）
+# 用法：
+#   1) 复制 .env.example 为 .env，设置 SOPHOS_VIDEOS_HOST（宿主视频目录）
+#   2) docker compose up -d --build
+#   3) 首次拉模型：docker compose run --rm sophos python scripts/download_models.py
+#   4) 浏览器打开 http://localhost:8000 ，在「任务与设置」确认工作目录为 /videos
+#
+# 注意（Windows 宿主）：DB 中 video.path 存的是**容器内路径**（/videos/...），
+# 因此工作目录一律通过 WebUI 填 /videos；换宿主目录只需改 .env 的映射，不动数据库。
+
+services:
+  sophos:
+    build: .
+    image: sophos:latest
+    container_name: sophos
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data                      # db / models / thumbs / logs（持久化）
+      - ${SOPHOS_VIDEOS_HOST:-./videos}:/videos:ro   # 视频源目录（只读，可指向宿主任意目录）
+    environment:
+      SOPHOS_DATA_DIR: /app/data
+      SOPHOS_MODELS_DIR: /app/data/models
+      SOPHOS_WORK_DIRS: '["/videos"]'          # 首次初始化默认工作目录（容器内路径）
+      SOPHOS_SAMPLE_INTERVAL_SEC: "2"
+      SOPHOS_AUTO_TRAIN_EVERY: "30"
+    restart: unless-stopped

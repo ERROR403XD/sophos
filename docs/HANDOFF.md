@@ -5,14 +5,36 @@
 
 ## 当前状态快照
 
-- **最新完成批次**：M6（用户偏好接续训练），2026-09-16
-- **下一批次**：M7（Docker 部署与端到端收尾），入口指引见下方 M6 交接记录
-- **版本**：v0.6.0（git 已管理，tag v0.5.0 起步）
+- **最新完成批次**：M7（Docker 部署产物就绪；容器实测被宿主环境阻塞），2026-09-16
+- **下一批次**：无代码批次待做——唯一遗留为"有 Docker 的机器上跑 `docker compose up -d --build` 实机验收"（用户动作，见 M7 交接记录）
+- **版本**：v0.7.0（git tag：v0.5.0 / v0.6.0 / v0.7.0）
 - **项目根**：`X:\Sophos`
 
 ## 当前进行中
 
-无（M6 已收口，等待 M7 开工）。
+无（M1-M7 代码与文档全部收口；等待用户：① Docker 实机验收 → tag v1.0.0；② 真实片源入库后的效果抽检）。
+
+---
+
+## 交接记录 — M7（2026-09-16）
+
+### 完成内容
+- **部署产物（根目录）**：`Dockerfile`（多阶段：node:22-alpine 构建前端 → python:3.12-slim + apt ffmpeg；模型不打镜像，卷挂载提供——体积与非商业许可原因）、`docker-compose.yml`（`/videos:ro` + `./data` 持久化卷 + SOPHOS_ 环境变量）、`.env.example`、`.dockerignore`
+- **关键约定（Windows 宿主）**：DB 中 `video.path` 存容器内路径 `/videos/...`，工作目录一律填 `/videos`，换宿主目录只改 `.env` 映射不动 DB（已写入 docker/README 与 compose 注释）
+- `scripts/backup_db.py`：`VACUUM INTO` 在线备份（本机实测 ok，输出 data/backups/）
+- `docker/README.md` 部署指南定稿；README 快速开始改为 Docker 优先
+- 本机 Docker 未安装（安装属系统级变更 WSL2+重启，留用户决策）——**容器实机验收是唯一未闭环项**
+
+### 测试与验证结果
+- `python -m pytest`：36 passed
+- backup 脚本实测通过；Dockerfile/compose 人工静态审查（无 docker 环境无法 build）
+- git：v0.5.0（基线）→ v0.6.0（M6 训练）→ 本批次提交 v0.7.0
+
+### 下一步（完结路径）
+1. 用户在有 Docker 的机器（或本机装 Docker Desktop 后）：`copy .env.example .env` → 设 `SOPHOS_VIDEOS_HOST` → `docker compose up -d --build` → `docker compose run --rm sophos python scripts/download_models.py` → WebUI 全流程
+2. 验收通过：`git tag v1.0.0` + DEVELOPMENT_PLAN M7 勾掉末项
+3. 遇到构建/路径问题：优先排查 apt 源、`/videos` 映射与 `safe.directory`（git 操作在容器内不需要）；结论回写 docker/README.md
+4. 长期可选：真实片源抽检打分/聚类质量、mkv 转码播放评估、非线性个性化模型（ADR-008 可选项）、跨视频人物合并（ARCHITECTURE §6）
 
 ---
 

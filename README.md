@@ -105,7 +105,19 @@ X:\Sophos\
 
 详细任务清单、验收标准与风险见 **[docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md)**。
 
-## 快速开始（开发模式，M5 起可用）
+## 快速开始
+
+### Docker 一键部署（推荐，见 [docker/README.md](docker/README.md)）
+
+```cmd
+cd /d X:\Sophos
+copy .env.example .env        :: 编辑 .env 设置宿主视频目录 SOPHOS_VIDEOS_HOST
+docker compose up -d --build
+docker compose run --rm sophos python scripts/download_models.py   :: 首次拉模型
+:: 打开 http://localhost:8000
+```
+
+### 开发模式
 
 ```cmd
 cd /d X:\Sophos\backend
@@ -116,7 +128,7 @@ cd /d X:\Sophos\backend
 
 WebUI 五个页签：**评分**（1-10 + 👍👎，自动下一张）、**对比**（A/B 选更好一张）、**视频库**（分数表 + 在线播放）、**训练**（个性化打分器训练/启用/回退）、**任务与设置**（目录管理 + 扫描/处理）。前端开发模式：`cd frontend && set PATH=X:\Sophos\tools\node-v22.23.2-win-x64;%PATH% && npm run dev`（需先 `npm install`）。
 
-本机已预置：ffmpeg（`tools/ffmpeg-*/bin`，自动定位）、模型四件套（`data/models/`：SCRFD+genderage+MobileFaceNet+颜值 ResNet18）、node 便携版。最终部署方式（Docker）将在 M7 落地，规划见 [docker/README.md](docker/README.md)。
+本机开发已预置：ffmpeg（`tools/ffmpeg-*/bin`，自动定位）、模型四件套（`data/models/`）、node 便携版、MinGit（`tools/cmd/git.exe`）。
 
 ## 文档索引
 
