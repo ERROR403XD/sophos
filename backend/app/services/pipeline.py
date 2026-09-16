@@ -22,7 +22,7 @@ from app.config import settings
 from app.db.models import Face, FaceIdentity, FaceScore, Job, PairComparison, UserRating, Video
 from app.services import frame_sampler
 from app.services import aggregator
-from app.services.face_engine import FaceEngine, FaceSample
+from app.services.face_engine import FaceEngine, FaceSample, portrait_crop
 from app.services.jobs import register_handler
 from app.services.kv import get_work_dirs
 from app.services.clustering import cluster_embeddings, merge_groups
@@ -161,13 +161,17 @@ def _gender_filter(groups: list[list[int]], samples: list[FaceSample]) -> list[l
 
 
 def _persist_groups(session: Session, video: Video,
-                    samples: list[FaceSample], groups: list[list[int]]) -> int:
-    """组 → face_identity/face/缩略图/分 入库（R1 语义，独立函数便于单测）。
+                    samples: list[FaceSample], groups: list[list[int]],
+                    frames: list[Path] | None = None,
+                    interval_sec: float = 2.0) -> int:
+    """组 → face_identity/face/缩略图/分 入库（R1 语义 + R3 人像缩略图，独立函数便于单测）。
 
     - rep 优选：干净 > 姿态正面 > 质量高（P3/3c）；
     - mean_embedding：干净样本内取 top-N（P3/3b）；全遮挡（无干净样本）→ 置空
       （personalizer 据此剔出训练集，P2 特征隔离）；
-    - occluded=1 + occluded_source=auto：多数样本疑似遮挡或整组无干净样本。
+    - occluded=1 + occluded_source=auto：多数样本疑似遮挡或整组无干净样本；
+    - R3：缩略图用**人像取景**（头顶+20%/两侧+20%/向下+80%，见 face_engine.portrait_crop），
+      需要原始帧（frames 非空时从抽帧文件读取；None 时退回对齐脸，兼容单测/旧路径）。
     """
     n_identities = 0
     thumbs_dir = Path(settings.data_dir) / "thumbs"
@@ -221,7 +225,16 @@ def _persist_groups(session: Session, video: Video,
                 rep_face_id = face.id
         identity.rep_face_id = rep_face_id
         thumb = thumbs_dir / f"{identity.id}.jpg"
-        ok, buf = cv2.imencode(".jpg", rep_sample.aligned)
+        thumb_img = rep_sample.aligned  # 兜底：对齐脸
+        if frames:
+            idx = min(max(int(round(rep_sample.timestamp_sec / interval_sec)), 0),
+                      len(frames) - 1)
+            data = np.fromfile(str(frames[idx]), dtype=np.uint8)
+            frame_img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            if frame_img is not None:
+                thumb_img = portrait_crop(frame_img, rep_sample.bbox)
+        ok, buf = cv2.imencode(".jpg", thumb_img,
+                               [cv2.IMWRITE_JPEG_QUALITY, 90])
         if ok:
             buf.tofile(str(thumb))  # Unicode 安全写入
         if rep_sample.base_score is not None:
@@ -269,20 +282,23 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
                     except ValueError:
                         pass  # 裁剪过小
             samples.extend(frame_samples)
+
+        n_identities = 0
+        dropped_gender_groups = 0
+        if samples:
+            embs = np.stack([s.embedding for s in samples])
+            # R1 流水线顺序（ADR-014）：聚类 → 性别裁决 → 合并 pass → 修剪/入库
+            groups = cluster_embeddings(embs, threshold=settings.cluster_threshold)
+            n_after_cluster = len(groups)
+            groups = _gender_filter(groups, samples)
+            dropped_gender_groups = n_after_cluster - len(groups)
+            groups = merge_groups(embs, groups, threshold=settings.merge_threshold)
+            # R3：帧保留到入库后（缩略图人像取景需原始帧），finally 统一清理
+            n_identities = _persist_groups(
+                session, video, samples, groups,
+                frames=frames, interval_sec=settings.sample_interval_sec)
     finally:
         frame_sampler.cleanup_frames(frames_dir)
-
-    n_identities = 0
-    dropped_gender_groups = 0
-    if samples:
-        embs = np.stack([s.embedding for s in samples])
-        # R1 流水线顺序（ADR-014）：聚类 → 性别裁决 → 合并 pass → 修剪/入库
-        groups = cluster_embeddings(embs, threshold=settings.cluster_threshold)
-        n_after_cluster = len(groups)
-        groups = _gender_filter(groups, samples)
-        dropped_gender_groups = n_after_cluster - len(groups)
-        groups = merge_groups(embs, groups, threshold=settings.merge_threshold)
-        n_identities = _persist_groups(session, video, samples, groups)
 
     video.status = "done"
     video.identity_count = n_identities

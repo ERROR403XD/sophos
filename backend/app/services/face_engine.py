@@ -182,7 +182,16 @@ def align_face(img_bgr: np.ndarray, kps: np.ndarray, size: int = 112) -> np.ndar
 
 
 def quality_score(img_bgr: np.ndarray, bbox: tuple[float, float, float, float]) -> float:
-    """启发式质量分 0-1：拉普拉斯清晰度（人脸区域）× 尺寸因子。"""
+    """启发式质量分 0-1（R3 v3）：清晰度 × 尺寸 × 曝光 × 对比度。
+
+    R3 治"暗脸/糊脸"（宁缺毋滥），四因子须同时达标：
+    - sharp：拉普拉斯方差 / 80（**重新定标**：正常视频人脸 lap≈32-57 → 0.4-0.7，
+      模糊 <20 → <0.25；旧 /200 归一把视频脸全压在 0.15-0.3 无法区分）；
+    - size：短边/128 封顶；
+    - exposure：平均亮度 <30 线性衰减到 0（暗场治理），≥55 满分；
+    - contrast：灰度标准差 <12 衰减到 0（灰蒙蒙治理），≥32 满分。
+    阈值 SOPHOS_MIN_QUALITY 默认 0.30（R3 由 0.15 上调；E01 已认可脸实测 0.30-0.71）。
+    """
     x1, y1, x2, y2 = [int(round(v)) for v in bbox]
     h, w = img_bgr.shape[:2]
     x1, y1 = max(0, x1), max(0, y1)
@@ -191,9 +200,12 @@ def quality_score(img_bgr: np.ndarray, bbox: tuple[float, float, float, float]) 
         return 0.0
     crop = cv2.cvtColor(img_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
     blur = cv2.Laplacian(crop, cv2.CV_64F).var()
-    sharp = min(1.0, blur / 200.0)
+    sharp = min(1.0, blur / 80.0)
     size_factor = min(1.0, min(x2 - x1, y2 - y1) / 128.0)
-    return float(round(sharp * size_factor, 4))
+    lum = float(crop.mean())
+    exposure = float(np.clip((lum - 30.0) / 25.0, 0.0, 1.0))
+    contrast = float(np.clip((float(crop.std()) - 12.0) / 20.0, 0.0, 1.0))
+    return float(round(sharp * size_factor * exposure * contrast, 4))
 
 
 # ---------------- R1(P2)：截断 / 姿态 / 遮挡启发式 ----------------
@@ -237,6 +249,31 @@ def square_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, float],
     if ix2 > ix1 and iy2 > iy1:
         canvas[iy1 - sy1:iy2 - sy1, ix1 - sx1:ix2 - sx1] = img_bgr[iy1:iy2, ix1:ix2]
     return cv2.resize(canvas, (size, size))
+
+
+# R3：缩略图人像取景比例（相对 bbox 自身边长）——头顶 +20%、两侧各 +20%、向下 +80%
+PORTRAIT_TOP, PORTRAIT_SIDE, PORTRAIT_BOTTOM = 0.20, 0.20, 0.80
+PORTRAIT_HEIGHT = 320  # 缩略图输出高度（评分卡片显示 280px，留余量）
+
+
+def portrait_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, float],
+                  height: int = PORTRAIT_HEIGHT) -> np.ndarray:
+    """人像取景裁剪（R3）：bbox 按头顶+20%/两侧各+20%/向下+80% 外扩（越界截断于画幅），
+    按比例缩放到目标高度。用于缩略图展示（审美观感），不用于特征/打分输入。
+    """
+    h, w = img_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox
+    bw, bh = x2 - x1, y2 - y1
+    ex1 = max(0, int(round(x1 - PORTRAIT_SIDE * bw)))
+    ex2 = min(w, int(round(x2 + PORTRAIT_SIDE * bw)))
+    ey1 = max(0, int(round(y1 - PORTRAIT_TOP * bh)))
+    ey2 = min(h, int(round(y2 + PORTRAIT_BOTTOM * bh)))
+    crop = img_bgr[ey1:ey2, ex1:ex2]
+    if crop.size == 0:
+        crop = img_bgr
+    scale = height / crop.shape[0]
+    out = cv2.resize(crop, (max(1, int(round(crop.shape[1] * scale))), height))
+    return out
 
 
 # yaw 经验放大系数：asym=(dL-dR)/(dL+dR) → yaw=arcsin(asym)×AMP。

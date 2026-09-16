@@ -50,7 +50,7 @@ job / kv_setting：独立表
 | thumb_path | TEXT | 对齐后人脸缩略图（样本级，M3 可只存 identity 级） |
 | bbox_x1 / y1 / x2 / y2 | REAL | 原帧坐标 |
 | det_score | REAL | 检测置信度 |
-| quality_score | REAL | 清晰度+尺寸综合 0-1（R1 起作真实准入门：<min_quality 丢弃） |
+| quality_score | REAL | R3 v3：清晰度(lap/80)×尺寸×曝光×对比度 0-1（R1 起作真实准入门：<min_quality(默认0.30) 丢弃） |
 | female_prob | REAL | genderage 女性概率（R1 起仅为样本级记录值，准入裁决在 identity 级） |
 | pose_yaw / pose_pitch | REAL | R1(P2)：5 点启发式姿态角（度，低头为正）；存量行为空=不参与偏好 |
 | pose_class | TEXT | R1(P2)：frontal(\|yaw\|≤15) / near(≤45) / side(≤80) |

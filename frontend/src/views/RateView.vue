@@ -10,7 +10,7 @@
   </div>
   <div v-else style="max-width:860px; margin:0 auto; text-align:center">
     <el-card shadow="hover">
-      <img :src="face.rep_thumb" style="width:280px; height:280px; object-fit:cover; border-radius:8px" />
+      <img :src="face.rep_thumb" style="height:300px; width:auto; max-width:100%; border-radius:8px" />
       <div style="margin:14px 0 4px">
         <el-tag type="info" effect="plain">基础分 {{ face.base_score ?? '—' }}</el-tag>
         <el-tag v-if="face.personalized_score != null" type="warning" effect="plain">

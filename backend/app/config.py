@@ -34,7 +34,7 @@ class Settings(BaseSettings):
 
     # ---- R1(P1/P2/P3)：面容准入与聚类（ADR-014） ----
     female_identity_threshold: float = 0.60  # identity 级女性裁决阈值（单样本 identity 用更严的 0.65，见 pipeline）
-    min_quality: float = 0.15                # 样本质量门（拉普拉斯×尺寸分，低于此丢弃）
+    min_quality: float = 0.30                # 样本质量门（R3 v3：清晰度×尺寸×曝光×对比度四因子；宁缺毋滥）
     max_yaw_deg: float = 80.0                # 姿态剔除阈值：只剔极端角度（probe_pose.py 定标后可调）
     max_pitch_deg: float = 40.0
     merge_threshold: float = 0.78            # 聚类后合并 pass 的组间余弦阈值（防碎片化）

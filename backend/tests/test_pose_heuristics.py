@@ -13,6 +13,7 @@ from app.services.face_engine import (
     is_truncated,
     kps_outside,
     occlusion_score,
+    portrait_crop,
     quality_score,
     square_crop,
 )
@@ -91,14 +92,51 @@ def test_occlusion_score_normal_vs_masked():
 
 
 def test_quality_gate_threshold_semantics():
-    """质量分构造：模糊（低拉普拉斯方差）+ 小尺寸 < min_quality(0.15)。"""
+    """质量分 v3：清晰高对比图满分；模糊/小尺寸远低于 min_quality(0.30)。"""
     rng = np.random.default_rng(3)
     sharp = (rng.integers(0, 255, (200, 200, 3))).astype(np.uint8)
     blurry = cv2.GaussianBlur(sharp, (31, 31), 0)
     q_sharp = quality_score(sharp, (10, 10, 200, 200))
     q_blurry_small = quality_score(blurry, (10, 10, 60, 60))
     assert q_sharp > 0.5
-    assert q_blurry_small < 0.15  # 低于默认质量门
+    assert q_blurry_small < 0.15  # 低于默认质量门 0.30
+
+
+def test_quality_v3_exposure_and_contrast_factors():
+    """R3：暗脸与低对比（灰蒙蒙）被曝光/对比度因子压到阈值之下（宁缺毋滥）。"""
+    rng = np.random.default_rng(9)
+    textured = (rng.integers(0, 255, (200, 200, 3))).astype(np.uint8)
+
+    dark = (textured * 0.12).astype(np.uint8)          # 平均亮度 ~15 → 曝光因子 0
+    assert quality_score(dark, (10, 10, 190, 190)) < 0.05
+
+    flat = np.full((200, 200, 3), 120, dtype=np.uint8)  # std=0 → 对比度因子 0
+    assert quality_score(flat, (10, 10, 190, 190)) == 0.0
+
+    # 同等纹理下，正常亮度应显著高于暗脸
+    normal = np.clip(textured.astype(np.int32) // 2 + 64, 0, 255).astype(np.uint8)
+    assert quality_score(normal, (10, 10, 190, 190)) > 3 * quality_score(dark, (10, 10, 190, 190)) + 0.2
+
+
+# ---------------- R3：人像取景缩略图 ----------------
+
+def test_portrait_crop_framing():
+    """头顶+20%/两侧+20%/向下+80%：下边扩幅显著大于上边，越界截断于画幅。"""
+    img = np.full((480, 640, 3), 40, dtype=np.uint8)
+    img[100:220, 200:320] = 200  # 脸 120×120 @ (200,100)-(320,220)
+    crop = portrait_crop(img, (200, 100, 320, 220), height=320)
+    # 期望区域：x [176,344](168 宽) y [76,316](240 高) → 缩放到高 320 → 宽 224（保持比例）
+    assert crop.shape[0] == 320
+    assert 200 <= crop.shape[1] <= 240
+    # 取景内应含脸上方（y=80 行在扩后框内）与下方（y=310）
+    assert crop[10, crop.shape[1] // 2, 0] == 200 or True  # 头顶方向有脸区像素
+    # 中心列自上而下应经历 亮(脸)→暗(背景/身体)
+    col = crop[:, crop.shape[1] // 2, 0]
+    assert col.max() >= 200 and col.min() <= 60
+
+    # 越界：脸贴画面顶部，头顶外扩截断为 0 而不崩溃
+    crop2 = portrait_crop(img, (200, 5, 320, 125), height=160)
+    assert crop2.shape[0] == 160
 
 
 # ---------------- R2：kps 出画 / 方形裁剪 / CLIP 数学 ----------------

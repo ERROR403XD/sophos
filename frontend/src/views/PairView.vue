@@ -15,7 +15,7 @@
     <div v-else style="display:flex; justify-content:center; gap:24px; flex-wrap:wrap">
       <el-card v-for="side in ['a', 'b']" :key="side" shadow="hover"
                style="width:320px; cursor:pointer" @click="choose(side)">
-        <img :src="pair[side].rep_thumb" style="width:280px; height:280px; object-fit:cover; border-radius:8px" />
+        <img :src="pair[side].rep_thumb" style="height:300px; width:auto; max-width:280px; object-fit:contain; border-radius:8px" />
         <div style="margin-top:10px">
           <el-tag type="info" effect="plain">基础分 {{ pair[side].base_score ?? '—' }}</el-tag>
           <el-tag v-if="pair[side].female_prob_mean != null" type="info" effect="plain">
