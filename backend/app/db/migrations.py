@@ -28,9 +28,12 @@ NEW_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("pose_pitch", "REAL"),
         ("pose_class", "TEXT"),
         ("occlusion_score", "REAL"),
+        ("clip_female_prob", "REAL"),
+        ("clip_profile_prob", "REAL"),
     ],
     "face_identity": [
         ("female_prob_mean", "REAL"),
+        ("clip_female_mean", "REAL"),
         ("occluded", "INTEGER DEFAULT 0"),
         ("occluded_source", "TEXT"),
     ],

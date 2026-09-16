@@ -52,6 +52,8 @@ class FaceSample:
 
     R1(ADR-014)：性别不再做样本级过滤，female_prob 仅为记录值
     （identity 级裁决在聚类后进行）；occlusion_score 仅为提示值。
+    R2：clip_female_prob / clip_profile_prob 为 CLIP 第二意见记录值
+    （性别与 genderage 一致同意才入库；侧脸概率超阈值样本剔除）。
     """
     bbox: tuple[float, float, float, float]
     det_score: float
@@ -64,6 +66,8 @@ class FaceSample:
     pose_pitch: float | None = None  # 度（低头为正）
     pose_class: str | None = None    # frontal | near | side
     occlusion_score: float | None = None  # 0-1，≥0.6 视为疑似遮挡
+    clip_female_prob: float | None = None   # R2：CLIP 女性 0-1（缺模型为 None）
+    clip_profile_prob: float | None = None  # R2：CLIP 侧脸 0-1（缺模型为 None）
     base_score: float | None = None  # M4：流水线注入的颜值分（0-100）
 
 
@@ -207,6 +211,34 @@ def is_truncated(bbox: tuple[float, float, float, float],
             or over_t > ratio * h_box or over_b > ratio * h_box)
 
 
+def kps_outside(kps: np.ndarray, frame_w: int, frame_h: int, tol: float = 2.0) -> bool:
+    """任一关键点出画（±tol 容差）→ 脸明显不完整（R2：治"明显看不全"）。"""
+    xs, ys = kps[:, 0], kps[:, 1]
+    return bool((xs < -tol).any() or (ys < -tol).any()
+                or (xs > frame_w + tol).any() or (ys > frame_h + tol).any())
+
+
+def square_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, float],
+                margin: float = 0.15, size: int = 224) -> np.ndarray:
+    """bbox 外扩为方形裁剪（出画部分补边）→ resize size×size（CLIP 输入，保整脸）。"""
+    h, w = img_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    side = max(x2 - x1, y2 - y1) * (1.0 + 2.0 * margin)
+    half = side / 2.0
+    # 方形区域（原图坐标），越界部分用边缘补
+    sx1, sy1 = int(round(cx - half)), int(round(cy - half))
+    sx2, sy2 = int(round(cx + half)), int(round(cy + half))
+    chan = img_bgr.shape[2] if img_bgr.ndim == 3 else 1
+    canvas = np.zeros((max(sy2 - sy1, 1), max(sx2 - sx1, 1), chan), dtype=img_bgr.dtype)
+    # 源区域与目标区域对齐拷贝
+    ix1, iy1 = max(0, sx1), max(0, sy1)
+    ix2, iy2 = min(w, sx2), min(h, sy2)
+    if ix2 > ix1 and iy2 > iy1:
+        canvas[iy1 - sy1:iy2 - sy1, ix1 - sx1:ix2 - sx1] = img_bgr[iy1:iy2, ix1:ix2]
+    return cv2.resize(canvas, (size, size))
+
+
 # yaw 经验放大系数：asym=(dL-dR)/(dL+dR) → yaw=arcsin(asym)×AMP。
 # 依据：正脸 asym≈±0.1、3/4 侧≈0.5、近全侧≈0.85；×1.5 后分别 ≈9°/45°/87°，
 # 与肉眼角度量级吻合（scripts/probe_pose.py 真实片源定标可调）。
@@ -288,12 +320,15 @@ def occlusion_score(aligned: np.ndarray) -> float:
 
 
 class FaceEngine:
-    """三模型组合引擎：检测 → 对齐 → 性别 → 特征。"""
+    """多模型组合引擎：检测 → 对齐 → 性别 → 特征（+ R2 CLIP 第二意见，可选）。"""
 
     def __init__(self, models_dir: str | Path,
                  det_name: str = "det_500m.onnx",
                  emb_name: str = "w600k_mbf.onnx",
                  gender_name: str = "genderage.onnx",
+                 clip_name: str = "clip_vitb32_face.onnx",
+                 clip_prompts_name: str = "clip_vitb32_prompts.npz",
+                 headpose_name: str = "headpose_resnet18.onnx",
                  providers=None):
         models_dir = Path(models_dir)
         for name in (det_name, emb_name, gender_name):
@@ -307,6 +342,37 @@ class FaceEngine:
         providers = providers or ["CPUExecutionProvider"]
         self.emb_session = ort.InferenceSession(str(models_dir / emb_name), providers=providers)
         self.gender_session = ort.InferenceSession(str(models_dir / gender_name), providers=providers)
+
+        # R2：头部姿态模型（可选；6DRepNet 系 ResNet-18，见 data/models/README.md）。
+        # 文件缺失时姿态回退到 5 点启发式 estimate_pose。
+        self.headpose_session = None
+        hp_path = models_dir / headpose_name
+        if hp_path.is_file():
+            self.headpose_session = ort.InferenceSession(str(hp_path), providers=providers)
+            self.headpose_input = self.headpose_session.get_inputs()[0].name
+            shape = self.headpose_session.get_inputs()[0].shape
+            self.headpose_size = (int(shape[2]) if isinstance(shape[2], int) and shape[2] > 0
+                                  else 224)
+
+        # R2：CLIP 第二意见（可选——文件缺失时置 None，调用方降级为仅 genderage）
+        self.clip_session = None
+        self.clip_prompts = None
+        clip_path = models_dir / clip_name
+        prompts_path = models_dir / clip_prompts_name
+        if clip_path.is_file() and prompts_path.is_file():
+            self.clip_session = ort.InferenceSession(str(clip_path), providers=providers)
+            z = np.load(prompts_path, allow_pickle=False)
+            # 类别矩阵：gender=[female,male]，pose=[frontal,profile]，
+            # occlusion=[clear_face,occluded_face]（文本向量已在共享空间）
+            self.clip_prompts = {
+                "gender": np.stack([z["female"], z["male"]]).astype(np.float32),
+                "pose": np.stack([z["frontal"], z["profile"]]).astype(np.float32),
+                "occlusion": np.stack([z["clear_face"], z["occluded_face"]]).astype(np.float32),
+                "proj": z["visual_projection"].astype(np.float32),  # [512,768]
+                "logit_scale": float(z["logit_scale"]),
+                "mean": z["mean"].astype(np.float32),
+                "std": z["std"].astype(np.float32),
+            }
 
     # ---- 单模型接口 ----
     def detect(self, img_bgr: np.ndarray, det_thresh: float = 0.5) -> list[Detection]:
@@ -336,16 +402,84 @@ class FaceEngine:
         vec = np.asarray(out).reshape(-1).astype(np.float32)
         return vec / max(1e-9, float(np.linalg.norm(vec)))
 
+    # ---- R2：CLIP 第二意见（性别 + 侧脸，零样本双任务）----
+
+    @property
+    def clip_ready(self) -> bool:
+        return self.clip_session is not None
+
+    # ---- R2：头部姿态模型（6DRepNet 系；yaw/pitch 度，低头为正）----
+
+    @property
+    def headpose_ready(self) -> bool:
+        return self.headpose_session is not None
+
+    def headpose(self, crop_bgr: np.ndarray) -> tuple[float, float]:
+        """头部姿态模型 → (yaw_deg, pitch_deg)。输入 square_crop 产物（自动缩放到模型尺寸）。
+
+        预处理：BGR→RGB、resize、/255、ImageNet mean/std（与上游 onnx_inference.py 一致）；
+        输出 3×3 旋转矩阵 → 欧拉角（yaw 绕 y，pitch 绕 x，低头为正——实测标定）。
+        """
+        if not self.headpose_ready:
+            raise RuntimeError("headpose model not available (headpose_resnet18.onnx)")
+        size = self.headpose_size
+        x = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+        x = cv2.resize(x, (size, size)).astype(np.float32) / 255.0
+        x = (x - np.array([0.485, 0.456, 0.406], np.float32)) \
+            / np.array([0.229, 0.224, 0.225], np.float32)
+        blob = x.transpose(2, 0, 1)[None]
+        r = np.asarray(self.headpose_session.run(None, {self.headpose_input: blob})[0]) \
+            .reshape(3, 3)
+        sy = math.sqrt(r[0, 0] ** 2 + r[1, 0] ** 2)
+        if sy < 1e-6:
+            pitch = math.degrees(math.atan2(-r[1, 2], r[1, 1]))
+            yaw = math.degrees(math.atan2(-r[2, 0], sy))
+        else:
+            pitch = math.degrees(math.atan2(r[2, 1], r[2, 2]))
+            yaw = math.degrees(math.atan2(-r[2, 0], sy))
+        return round(yaw, 2), round(pitch, 2)
+
+    def clip_probs(self, crop_bgr: np.ndarray) -> tuple[float, float, float]:
+        """CLIP 零样本 → (female_prob, profile_prob, occluded_prob)。
+
+        预处理：RGB、/255、CLIP 官方 mean/std、224×224（输入须为 square_crop 产物）。
+        ONNX 输出 pooler_output[768] → visual_projection[512,768] 投影至共享空间；
+        文本向量已在导出期固化（scripts/export_clip_gender.py），运行时只跑视觉塔。
+        实测（E01 + lena）：gender 分离完美；profile 对紧裁剪区分度有限（仅拦近背面，
+        见 SOPHOS_CLIP_PROFILE_MAX）；occluded 误报高**不作判定依据**，仅记录审计。
+        """
+        if not self.clip_ready:
+            raise RuntimeError("CLIP not available (missing clip_vitb32_face.onnx/prompts)")
+        p = self.clip_prompts
+        x = crop_bgr[:, :, ::-1].astype(np.float32) / 255.0
+        x = (x - p["mean"]) / p["std"]
+        blob = x.transpose(2, 0, 1)[None].copy()
+        c_in = self.clip_session.get_inputs()[0].name
+        pooled = np.asarray(self.clip_session.run(None, {c_in: blob})[0]).reshape(-1)
+        img = p["proj"] @ pooled  # → 共享空间 512
+        img = img / max(1e-9, float(np.linalg.norm(img)))
+
+        def _pair(matrix: np.ndarray) -> float:
+            sims = p["logit_scale"] * (matrix @ img)  # [2]
+            e = np.exp(sims - sims.max())
+            probs = e / e.sum()
+            return float(probs[0])  # 第 0 类 = female / frontal / clear
+
+        return (_pair(p["gender"]), _pair(p["pose"]),
+                round(1.0 - _pair(p["occlusion"]), 4))  # 第三值 = 遮挡概率
+
     # ---- 组合流水线：单帧 → 候选样本（性别裁决上移至 identity 级，R1/ADR-014）----
     def process_frame(self, img_bgr: np.ndarray, timestamp_sec: float = 0.0,
-                      det_thresh: float = 0.5, min_face: int = 64,
+                      det_thresh: float = 0.5, min_face: int = 80,
                       min_quality: float = 0.15,
-                      max_yaw_deg: float = 80.0, max_pitch_deg: float = 40.0
+                      max_yaw_deg: float = 80.0, max_pitch_deg: float = 40.0,
+                      clip_profile_max: float = 0.95
                       ) -> list[FaceSample]:
         """单帧 → 通过样本级门控的候选样本（男女都保留，供聚类后 identity 级裁决）。
 
-        门控顺序（先廉价后昂贵）：尺寸 → 截断 → 质量 → 姿态 → 对齐+推理。
-        female_prob / occlusion_score 只记录不裁决（P1/P2）。
+        门控顺序（先廉价后昂贵）：尺寸 → 截断(bbox+kps) → 质量 → 姿态（R2 模型优先，
+        缺文件回退 5 点启发式）→ 对齐+推理。
+        female_prob / occlusion_score / clip_* 只记录不裁决性别（P1/P2，R2）。
         """
         frame_h, frame_w = img_bgr.shape[:2]
         samples: list[FaceSample] = []
@@ -353,22 +487,38 @@ class FaceEngine:
             x1, y1, x2, y2 = det.bbox
             if min(x2 - x1, y2 - y1) < min_face:
                 continue
-            if is_truncated(det.bbox, frame_w, frame_h):
+            if is_truncated(det.bbox, frame_w, frame_h) or kps_outside(det.kps, frame_w, frame_h):
                 continue
             q = quality_score(img_bgr, det.bbox)
             if q < min_quality:
                 continue
-            yaw, pitch, pose_class = estimate_pose(det.kps)
+            if self.headpose_ready:
+                yaw, pitch = self.headpose(square_crop(img_bgr, det.bbox))
+            else:
+                yaw, pitch, _ = estimate_pose(det.kps)
+            pose_class = ("frontal" if abs(yaw) <= 15
+                          else "near" if abs(yaw) <= 45 else "side")
             if abs(yaw) > max_yaw_deg or abs(pitch) > max_pitch_deg:
                 continue
             aligned = align_face(img_bgr, det.kps)
+            clip_fp = clip_pp = None
+            occ = occlusion_score(aligned)
+            if self.clip_ready:
+                crop = square_crop(img_bgr, det.bbox)
+                clip_fp, clip_pp, _clip_occ = self.clip_probs(crop)
+                # 注：CLIP occluded 在紧裁剪上误报高（lena 实测 0.795），不作遮挡依据，
+                # 仅记录返回值供审计；遮挡判定维持下半区纹理启发式（R2 结论）。
+                if clip_pp > clip_profile_max:
+                    continue  # R2：CLIP 判近背面剪影 → 剔除
+
             samples.append(FaceSample(
                 bbox=det.bbox, det_score=det.det_score, quality_score=q,
                 female_prob=self.female_prob(aligned),
                 timestamp_sec=timestamp_sec,
                 aligned=aligned, embedding=self.embed(aligned),
                 pose_yaw=yaw, pose_pitch=pitch, pose_class=pose_class,
-                occlusion_score=occlusion_score(aligned)))
+                occlusion_score=occ,
+                clip_female_prob=clip_fp, clip_profile_prob=clip_pp))
         return samples
 
 

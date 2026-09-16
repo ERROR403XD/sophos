@@ -18,7 +18,8 @@
         </el-tag>
         <el-tag type="info" effect="plain">{{ face.n_samples }} 帧</el-tag>
         <el-tag v-if="face.female_prob_mean != null" type="info" effect="plain">
-          女性 {{ Math.round(face.female_prob_mean * 100) }}%
+          女性 {{ Math.round(face.female_prob_mean * 100) }}%<template
+            v-if="face.clip_female_mean != null">·C{{ Math.round(face.clip_female_mean * 100) }}%</template>
         </el-tag>
         <el-tag effect="plain">{{ face.video_filename }} @ {{ fmtTime(face.timestamp_sec) }}</el-tag>
         <el-tag v-if="face.my_rating" type="success" effect="plain">已评: {{ face.my_rating }}</el-tag>

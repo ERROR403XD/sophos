@@ -25,9 +25,9 @@ class Settings(BaseSettings):
     # 仅用于 kv_setting.work_dirs 首次播种；之后以 WebUI/API 配置为准
     work_dirs: str = ""
 
-    # ---- 视频处理（M3 消费；R1 调整） ----
+    # ---- 视频处理（M3 消费；R1/R2 调整） ----
     sample_interval_sec: float = 2.0         # 抽帧间隔
-    min_face_size: int = 64                  # 最小人脸边长 px
+    min_face_size: int = 80                  # 最小人脸边长 px（R2：64→80，压超小路人脸）
     female_threshold: float = 0.5            # 样本级性别记录口径（不再做准入过滤，ADR-014）
     cluster_threshold: float = 0.68          # 视频内聚类余弦阈值
     det_threshold: float = 0.5               # 人脸检测置信度阈值
@@ -39,6 +39,14 @@ class Settings(BaseSettings):
     max_pitch_deg: float = 40.0
     merge_threshold: float = 0.78            # 聚类后合并 pass 的组间余弦阈值（防碎片化）
     max_samples_per_identity: int = 16       # mean_embedding 参与样本上限（修剪近重复帧）
+    allow_side_rep: bool = False             # R2：rep 为侧脸（yaw>45°）的 identity 不入评分库（用户验收反馈）
+
+    # ---- R2：CLIP 第二意见（性别一致同意 + 侧脸剔除；模型由 scripts/export_clip_gender.py 生成） ----
+    clip_enabled: bool = True                # 模型文件缺失时自动降级为仅 genderage（警告一次）
+    clip_gender_min: float = 0.50            # identity 级 CLIP 女性均值下限（与 genderage 均值须同时过）
+    clip_profile_max: float = 0.95           # 样本级 CLIP 侧脸概率上限。注意：紧脸裁剪上该 prompt 对
+                                             # 区分度差（正面也常判 profile，实测），仅拦近乎背面
+                                             # 的剪影；性别漏网由一致同意门控兜住（E01 实测分离完美）
 
     # ---- 模型文件（models_dir 缺省 = data_dir/models；测试可指向真实模型目录）----
     models_dir: Path | None = None

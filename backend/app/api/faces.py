@@ -50,6 +50,7 @@ def _item(identity: FaceIdentity, video: Video | None, score: FaceScore | None,
         "timestamp_sec": timestamp_sec,
         "n_samples": identity.n_samples,
         "female_prob_mean": identity.female_prob_mean,  # R1(P1)：identity 级性别置信度
+        "clip_female_mean": identity.clip_female_mean,  # R2：CLIP 第二意见（一致同意门控第二票）
         "occluded": bool(identity.occluded),            # R1(P2)：遮挡标记（auto/manual）
         "base_score": score.base_score if score else None,
         "personalized_score": score.personalized_score if score else None,

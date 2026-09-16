@@ -136,10 +136,12 @@ def _sample_rank(s: FaceSample) -> tuple[int, int, float]:
 
 
 def _gender_filter(groups: list[list[int]], samples: list[FaceSample]) -> list[list[int]]:
-    """identity 级女性裁决（R1/P1，ADR-014）：组内 female_prob 均值 ≥ 阈值才保留。
+    """identity 级女性裁决（R1/P1，ADR-014；R2 加 CLIP 一致同意票）。
 
     - 组均值稀释男性偶发误判（组内绝大多数帧 fp<0.5 才会被拒）；
     - 单样本 identity 无投票修正，用更严的 SINGLE_SAMPLE_FEMALE_THRESHOLD；
+    - R2：CLIP 可用时须**一致同意**（组内 CLIP 女性均值 ≥ clip_gender_min）——
+      genderage 在部分男性脸上高置信误判（实测 fp≥0.83），双模型合取堵漏；
     - 未过阈值 → 整组连同样本删除（面容库只含女性语义）。
     """
     keep: list[list[int]] = []
@@ -147,8 +149,14 @@ def _gender_filter(groups: list[list[int]], samples: list[FaceSample]) -> list[l
         mean_fp = float(np.mean([samples[i].female_prob for i in group]))
         threshold = (settings.female_identity_threshold if len(group) > 1
                      else SINGLE_SAMPLE_FEMALE_THRESHOLD)
-        if mean_fp >= threshold:
-            keep.append(group)
+        if mean_fp < threshold:
+            continue
+        clip_fps = [samples[i].clip_female_prob for i in group]
+        if clip_fps and all(v is not None for v in clip_fps):
+            clip_mean = float(np.mean(clip_fps))
+            if clip_mean < settings.clip_gender_min:
+                continue
+        keep.append(group)
     return keep
 
 
@@ -166,14 +174,22 @@ def _persist_groups(session: Session, video: Video,
     thumbs_dir.mkdir(parents=True, exist_ok=True)
     scorer = get_scorer()
     for group in groups:
+        ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))
+        # R2：rep 已是组内最优（干净>正面>清晰）；rep 仍为侧脸 → 整组不入评分库
+        #（用户验收反馈"侧脸不入"；组内不可能存在更正面的样本被丢）
+        if (not settings.allow_side_rep
+                and _POSE_RANK.get(samples[ranked[0]].pose_class or "", 3) >= 2):
+            continue
         identity = FaceIdentity(video_id=video.id, n_samples=len(group))
         session.add(identity)
         session.flush()
 
-        ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))
         clean = [idx for idx in ranked if _is_clean(samples[idx])]
         identity.female_prob_mean = round(
             float(np.mean([samples[i].female_prob for i in group])), 4)  # R1(P1)
+        clip_fps = [samples[i].clip_female_prob for i in group]
+        if clip_fps and all(v is not None for v in clip_fps):
+            identity.clip_female_mean = round(float(np.mean(clip_fps)), 4)  # R2
         pool = clean[:max(1, settings.max_samples_per_identity)]
         if pool:
             identity.mean_embedding = np.mean(
@@ -196,6 +212,8 @@ def _persist_groups(session: Session, video: Video,
                         pose_yaw=s.pose_yaw, pose_pitch=s.pose_pitch,
                         pose_class=s.pose_class,
                         occlusion_score=s.occlusion_score,
+                        clip_female_prob=s.clip_female_prob,
+                        clip_profile_prob=s.clip_profile_prob,
                         embedding=s.embedding.tobytes())
             session.add(face)
             session.flush()
@@ -242,7 +260,8 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
                 min_face=settings.min_face_size,
                 min_quality=settings.min_quality,
                 max_yaw_deg=settings.max_yaw_deg,
-                max_pitch_deg=settings.max_pitch_deg)
+                max_pitch_deg=settings.max_pitch_deg,
+                clip_profile_max=settings.clip_profile_max)
             if scorer is not None:
                 for s in frame_samples:
                     try:
@@ -277,6 +296,10 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
 
 def process_handler(session: Session, job: Job, params: dict) -> None:
     engine = get_face_engine()  # 模型缺失 → 异常 → job failed（信息明确）
+    if not engine.clip_ready:
+        log.warning("CLIP second-opinion model missing (clip_vitb32_face.onnx / "
+                    "clip_vitb32_prompts.npz); gender gating degraded to genderage-only "
+                    "(run scripts/export_clip_gender.py, see data/models/README.md)")
     if params.get("video_ids"):
         video_ids = [int(v) for v in params["video_ids"]]
         videos = [session.get(Video, v) for v in video_ids]

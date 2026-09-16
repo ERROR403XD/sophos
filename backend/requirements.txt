@@ -28,5 +28,6 @@ pillow>=10
 
 # ===== 转换期专用（运行时不依赖，已装在本机 venv，勿加入运行时 requirements） =====
 # torch 2.14.0+cpu / torchvision / onnx / onnxscript  → 仅 scripts/convert_beauty_model.py 用
+# transformers 5.x → 仅 scripts/export_clip_gender.py 用（R2 CLIP 第二意见导出，产物 clip_vitb32_*.onnx/.npz）
 # gdown → 下载 Google Drive 文件用（本项目最终未用上）
 # 运行时打分走 onnxruntime（上面 M3 段已含）

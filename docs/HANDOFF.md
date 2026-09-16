@@ -5,14 +5,61 @@
 
 ## 当前状态快照
 
-- **最新完成批次**：R1（v1.0.1 修复批次：面容质量与播放体验），2026-09-16，tag `v1.0.1`
-- **下一批次**：用户真实片源人工抽检（PLAN_v1.0.1 §11 验收清单 P1-P5）；若需调阈值/修问题走 v1.0.2；可选后续见 R1 交接记录"下一步入口"
-- **版本**：v0.7.0 → **v1.0.1**（git tag：v0.5.0 / v0.6.0 / v0.7.0 / v1.0.1）
+- **最新完成批次**：R2（v1.0.2：面容准入强化——CLIP 性别第二意见 + 头部姿态模型），2026-09-17，tag `v1.0.2`
+- **下一批次**：用户复检（建议处理 2-3 集看评分页）；可选后续见 R2 交接记录"下一步入口"
+- **版本**：**v1.0.2**（git tag：v0.5.0 / v0.6.0 / v0.7.0 / v1.0.1 / v1.0.2）
 - **项目根**：`X:\Sophos`（本机工作副本亦见 `D:\Code\Sophos`）；测试片源 `Z:\Sophos_data`（HIMYM S01 全季，1080p x265/AC3 mkv）
 
 ## 当前进行中
 
-无进行中开发项。待用户动作：①真实片源人工抽检（验收清单见 docs/PLAN_v1.0.1.md §11）；②Docker 实机验收（M7 遗留，不阻塞）。
+无进行中开发项。待用户动作：①用 v1.0.2 复检评分页质量；②Docker 实机验收（M7 遗留，不阻塞）。
+
+---
+
+## 交接记录 — R2（2026-09-17，v1.0.2）
+
+### 背景（用户 R1 验收反馈）
+
+清晰度改善达标，但：①仍有大量男性误入评分库，**部分女性置信度高达 98%**；②侧脸、超小脸、明显看不全的人脸仍在；建议不受限于原技术栈，并用"模型自身视觉能力"（即本会话的图像目检）参与验收。
+
+### 根因定性与方案（E01 全量目检审计，tools 见 scripts/export_review.py + contact_sheet）
+
+- **R1 基线审计**（17 identity 逐格目检）：13 女 ✓ + **4 男漏网**（id3 打电话男 fp0.79 / id6、id13 近全侧男 / id17 Ted 喝酒 fp0.83 近正面）。结论：genderage 对部分男性**系统性高置信误判**，identity 投票无法纠正 → 必须换/加模型
+- **CLIP 零样本探针**：同一批裁剪上 4 男 clip_female 全部 ≤0.07、13 女 ≥0.63 → **完美线性可分** → 采用"genderage + CLIP 一致同意"门控
+- **姿态**：启发式对近全侧脸系统性低估 ~30°（真 ~70° 估成 near≤45°）；kps 几何信号（眼距/质心偏移）噪声大（SCRFD 在运动模糊下关键点跳变，正脸 eyeSp 可低至 0.03）不可用；CLIP 零样本 profile 对紧裁剪无分离度（正面脸也 0.8+）→ 引入 6DRepNet 系 ResNet-18 姿态模型（对拍：真侧脸 -58~71° 精准）
+- **CLIP occluded prompt 实测误报高**（lena 帽子 0.795）→ 不作判定依据（曾短暂融合导致 lena 全遮挡误标，已回退）
+
+### 落地内容
+
+- **新模型两个**（均 MIT）：
+  - `clip_vitb32_face.onnx` + `clip_vitb32_prompts.npz`（视觉塔 ONNX + 固化 4 类 prompt 向量，`scripts/export_clip_gender.py`，转换期依赖 torch+transformers 5.17——**transformers 5.x 的 get_text_features 返回类型有变，走 text_model→pooler→text_projection 手动链路**；ONNX 导出用 dynamo=False 且 trace vision_model 本体，get_image_features 的 kwargs 转发 trace 不稳）
+  - `headpose_resnet18.onnx`（GitHub yakhyo/head-pose-estimation release 直链；输入 224 RGB ImageNet 归一化，输出 3×3 旋转矩阵 → yaw/pitch，低头为正）
+- **face_engine**：CLIP 会话 + `clip_probs`（female/profile/occluded 三值）+ `headpose`（6D 解码）；`process_frame` 门控顺序：尺寸(80) → 截断(bbox+kps 出画) → 质量 → **姿态模型**（回退启发式）→ CLIP profile 拦近背面(0.95) → 对齐+推理；`kps_outside`/`square_crop` 新增
+- **pipeline**：`_gender_filter` 双票一致同意（`clip_gender_min=0.50`，CLIP 缺失自动降级）；`_persist_groups` 侧脸 rep 拒绝（`allow_side_rep=false`，rep 是组内最优，rep 侧 = 整组侧）；`clip_female_mean/clip_profile_prob` 落库（migrations 补 3 列）
+- **config**：min_face_size 64→80、clip_enabled/clip_gender_min/clip_profile_max/allow_side_rep；`.env.example`、docker-compose 注释位同步
+- **前端**：评分页性别置信度小字显示双票（`女性 xx%·Cxx%`）；重新 build
+- **工具**：`scripts/export_review.py`（处理→rep 裁剪→接触表，供目检审计）、`scripts/probe_clip.py`（CLIP 对拍探针）
+
+### 验证（E01 单集快迭代，5s 间隔）
+
+- 迭代过程：R1 基线 17 identity（4 男 + 2 强侧女 + 酒杯低头脸）→ R2a 一致同意+min_face+kps 9 个（男全消，剩 2 强侧女）→ R2b 侧脸 rep 拒绝 7 个 → **R2c 最终 7 个：全女性、全部 frontal/near（姿态模型值）、无小脸/出画脸**，逐格目检确认
+- 头部姿态模型副产品：低头喝酒脸（pitch 77.7°）被 max_pitch=40 拦截 →"明显看不全"类同步收敛
+- lena 回归曾失败（CLIP profile 形参默认 0.60 未同步 config 的 0.95 + occlusion 误报），已修并沉淀为结论写入 ADR-016
+- pytest **79 passed**（R1 时 67；新增：一致同意门 3、侧脸 rep 2、kps/方形裁剪 2、CLIP 数学 2、headpose 解码 3）
+
+### 已知问题与未尽事宜
+
+- 姿态模型使单样本推理增加 ~15-25ms、CLIP ~60-100ms（CPU），处理吞吐略降（E01 实测可接受）
+- 眼罩/酒杯等**遮挡启发式仍漏检**（CLIP occluded 不可用）；此类脸保留可评分（原语义），但不会自动标记 occluded 进训练隔离——如需可后续人工标记（评分页开关）
+- CLIP/头部姿态模型文件为转换产物，**Docker 镜像不含**（同 beauty_scut 模式：卷挂载 data/models）；换机部署需在开发机跑 `scripts/export_clip_gender.py` + curl 下载 headpose
+- CLIP profile/occluded 的紧裁剪失真问题：若未来需要真侧脸/遮挡判定，应换专用模型（如 6DRepNet 已解决姿态；遮挡可用 face-parsing 分割）
+
+### 下一步入口
+
+1. 用户复检：重处理 2-3 集（旧数据建议重处理以获得新门控结果），评分页核对男性是否绝迹、侧脸/小脸是否消失
+2. 阈值微调：`SOPHOS_CLIP_GENDER_MIN`（误杀女性→调低）、`SOPHOS_ALLOW_SIDE_REP`（想要清晰侧脸→true）、`SOPHOS_MAX_YAW/PITCH_DEG`
+3. 真实全库重处理 22 集预估：新门控下单集约 5-8 分钟（5s 间隔参考 4 分钟），全季 ~2-3 小时
+4. 若复检通过即完结；新问题走 v1.0.3
 
 ---
 

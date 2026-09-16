@@ -11,6 +11,8 @@
 | `genderage.onnx` | 性别/年龄（女性过滤；gender 0=女 1=男） | insightface buffalo_s | ✅ 已装 |
 | `det_10g.onnx` | 人脸检测（SCRFD-10GF，更准，`--pkg buffalo_l` 可选） | insightface buffalo_l | 可选未装 |
 | `beauty_scut.onnx` | 基础颜值分（ResNet-18 回归，1-5→0-100） | HF `Gustrd/SCUT-FBP5500-PyTorch-Model`（MIT）经 `scripts/convert_beauty_model.py` 导出 | ✅ 已装（2026-09-16，实测 lena raw≈3.59→64.7 分） |
+| `clip_vitb32_face.onnx` + `clip_vitb32_prompts.npz` | R2 性别第二意见（CLIP ViT-B/32 零样本，性别+侧脸双任务） | HF `openai/clip-vit-base-patch32`（MIT）经 `scripts/export_clip_gender.py` 导出（临时依赖 torch+transformers） | ✅ 已装（2026-09-16；E01 审计 4 男性 leak 全部 clip_female≤0.07，13 女性 ≥0.63，完美分离） |
+| `headpose_resnet18.onnx` | R2 头部姿态（6DRepNet 系 ResNet-18，yaw/pitch/roll；治 5 点启发式对近全侧脸的低估） | GitHub `yakhyo/head-pose-estimation` release `weights/resnet18.onnx`（MIT，300W-LP 训练） | ✅ 已装（2026-09-16；E01 目检对拍：真侧脸 -58~71° 精准，启发式曾估 40°） |
 | `personalizer/v{n}.joblib` + `meta.json` | 个性化打分器（版本化） | 本项目训练产出 | M6 |
 
 注意：

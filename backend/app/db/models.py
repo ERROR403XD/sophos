@@ -65,6 +65,8 @@ class Face(Base):
     pose_pitch: Mapped[float | None] = mapped_column(Float)
     pose_class: Mapped[str | None] = mapped_column(Text)      # frontal|near|side
     occlusion_score: Mapped[float | None] = mapped_column(Float)  # R1(P2)：0-1 启发式遮挡提示（下半区低纹理）
+    clip_female_prob: Mapped[float | None] = mapped_column(Float)  # R2：CLIP 女性 0-1（缺模型/旧行为空）
+    clip_profile_prob: Mapped[float | None] = mapped_column(Float)  # R2：CLIP 侧脸 0-1
     embedding: Mapped[bytes | None] = mapped_column(BLOB)
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)
 
@@ -78,6 +80,7 @@ class FaceIdentity(Base):
     mean_embedding: Mapped[bytes | None] = mapped_column(BLOB)
     n_samples: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     female_prob_mean: Mapped[float | None] = mapped_column(Float)  # R1(P1)：组内样本 female_prob 均值（identity 级裁决依据）
+    clip_female_mean: Mapped[float | None] = mapped_column(Float)  # R2：组内 CLIP 女性均值（一致同意门控第二票）
     occluded: Mapped[int] = mapped_column(Integer, default=0)      # R1(P2)：0/1 遮挡标记（库内保留，仅影响训练）
     occluded_source: Mapped[str | None] = mapped_column(Text)      # auto|manual（manual 覆盖 auto）
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)

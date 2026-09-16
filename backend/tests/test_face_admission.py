@@ -67,6 +67,65 @@ def test_female_group_kept_and_male_fp_spikes_diluted(db, monkeypatch):
     assert kept == [[0, 1, 2, 3]]
 
 
+# ---------------- R2：CLIP 一致同意门控 ----------------
+
+def _with_clip(sample, clip_female):
+    sample.clip_female_prob = clip_female
+    sample.clip_profile_prob = 0.1
+    return sample
+
+
+def test_gender_agreement_gate_rejects_high_fp_male(db, monkeypatch):
+    """R2 核心场景：genderage 高置信误判（0.83~1.0）但 CLIP 判男 → 整组拒绝。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "female_identity_threshold", 0.60)
+    monkeypatch.setattr(settings, "clip_gender_min", 0.50)
+    samples = [_with_clip(_sample(i, female_prob=fp), cf)
+               for i, (fp, cf) in enumerate([(0.98, 0.04), (1.0, 0.07)])]
+    assert _gender_filter([[0, 1]], samples) == []  # 实测 Ted 类男性 fp≥0.83/clip≤0.07
+
+
+def test_gender_agreement_gate_keeps_consistent_female(db, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "female_identity_threshold", 0.60)
+    monkeypatch.setattr(settings, "clip_gender_min", 0.50)
+    samples = [_with_clip(_sample(i, female_prob=fp), cf)
+               for i, (fp, cf) in enumerate([(0.92, 0.91), (0.88, 0.63)])]
+    assert _gender_filter([[0, 1]], samples) == [[0, 1]]
+
+
+def test_gender_gate_degrades_without_clip(db, monkeypatch):
+    """clip 值缺失（旧模型/缺文件）→ 退回仅 genderage 行为。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "female_identity_threshold", 0.60)
+    samples = [_sample(i, female_prob=fp) for i, fp in enumerate([0.9, 0.8])]
+    samples[0].clip_female_prob = 0.9  # 只有一个样本有值 → 视为不可用
+    assert _gender_filter([[0, 1]], samples) == [[0, 1]]
+
+
+# ---------------- R2：侧脸 rep 不入库 ----------------
+
+def test_side_rep_identity_rejected(db, video, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "allow_side_rep", False)
+    samples = [_sample(0, quality=0.9, pose_class="side", base_score=80.0),
+               _sample(1, quality=0.5, pose_class="side", base_score=60.0)]
+    assert _persist_groups(db, video, samples, [[0, 1]]) == 0  # 整组跳过
+    assert db.execute(select(FaceIdentity)).scalars().all() == []
+
+
+def test_side_rep_identity_kept_when_allowed(db, video, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "allow_side_rep", True)
+    samples = [_sample(0, quality=0.9, pose_class="side", base_score=80.0)]
+    assert _persist_groups(db, video, samples, [[0]]) == 1
+
+
 def test_single_sample_stricter_threshold(db, monkeypatch):
     from app.config import settings
 

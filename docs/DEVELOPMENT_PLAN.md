@@ -15,6 +15,7 @@
 | M6 | 用户偏好接续训练 | ✅ | 2026-09-16 |
 | M7 | Docker 部署与端到端收尾 | 🚧 产物就绪，容器实测待宿主 Docker | 2026-09-16 |
 | R1 | v1.0.1 修复批次：性别裁决 / 质量姿态遮挡 / 同人合并 / 播放三档 / 按库筛选 | ✅ 完成（2026-09-16，tag v1.0.1）；真实片源人工抽检为后续用户验收项 | 2026-09-16 |
+| R2 | v1.0.2 强化批次：CLIP 性别第二意见 + 头部姿态模型 + 侧脸/小脸治理 | ✅ 完成（2026-09-17，tag v1.0.2）；待用户复检 | 2026-09-17 |
 
 版本号约定：M1→v0.1.x，M2→v0.2.x … M7→v1.0.0；修复批次 R1→v1.0.1。
 
@@ -120,6 +121,21 @@
 - [x] T9 文档回写（PLAN §12）+ 批次提交 + `git tag v1.0.1`（随批次完成，沿 M7 先例；PLAN §11 五条标准的人工抽检列为用户验收项，若需调阈值走 v1.0.2 修复批次）
 
 出口条件：pytest 全绿（✅ 67 passed）+ 文档回写（✅）；人工抽检（PLAN §11）待用户。
+
+## R2 — v1.0.2 强化批次 ✅（2026-09-17 开发完成，待用户复检）
+
+**背景**：R1 验收反馈——清晰度达标，但男性误入仍多（部分女性置信 98%）、侧脸/超小脸/看不全仍漏。要求不受限于原技术栈，并以"模型视觉能力"（会话内目检）参与验收。**根因取证与迭代实录见 HANDOFF.md R2 节，决策依据见 DECISIONS ADR-016。**
+
+- [x] 目检审计工具：`scripts/export_review.py`（处理→rep 裁剪→接触表）+ `probe_clip.py`（CLIP 对拍）；E01 基线审计定位 4 男性漏网（genderage 系统性高置信误判 0.83–1.00）与 2 强侧女
+- [x] CLIP ViT-B/32 第二意见：`export_clip_gender.py` 导出视觉塔 ONNX + 固化 prompt 向量；identity 级与 genderage **一致同意**门控（`clip_gender_min=0.50`，缺模型自动降级）；`clip_female_mean/clip_profile_prob` 落库（migrations +3 列）
+- [x] 头部姿态模型：`headpose_resnet18.onnx`（6DRepNet 系，GitHub release 直链）替代 5 点启发式做样本姿态门与 rep 侧脸拒绝（`allow_side_rep=false`）；缺文件回退启发式
+- [x] 几何门收紧：`min_face_size` 64→80；`kps_outside` 关键点出画剔除
+- [x] 实测排除项（ADR-016）：CLIP 零样本 profile/occluded 紧裁剪不可用（误杀 lena 曾回归失败，已回退 occlusion 融合并修正形参默认值）
+- [x] E01 迭代验证：17 → 9 → **7 identity（全女性、全 frontal/near、无小脸/出画脸），逐格目检通过**
+- [x] pytest 67 → **79 passed**（一致同意门 3 / 侧脸 rep 2 / kps+方裁 2 / CLIP 数学 2 / headpose 解码 3）
+- [x] 前端评分页双票置信度小字 + rebuild；文档（HANDOFF/DEVELOPMENT_PLAN/DECISIONS/README/.env.example/models README）+ tag v1.0.2
+
+出口条件：E01 目检审计通过（✅）+ pytest 全绿（✅）；用户全库复检待做。
 
 ---
 
