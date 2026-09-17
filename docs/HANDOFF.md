@@ -5,14 +5,56 @@
 
 ## 当前状态快照
 
-- **最新完成批次**：R3（v1.0.3：人像取景缩略图 + 质量门 v3），2026-09-17，tag `v1.0.3`
-- **下一批次**：用户复检评分页（取景/清晰度/暗脸）；可选后续见 R3 交接记录"下一步入口"
-- **版本**：**v1.0.3**（git tag：… / v1.0.1 / v1.0.2 / v1.0.3）
-- **项目根**：`X:\Sophos`；测试片源 `Z:\Sophos_data`（HIMYM S01，1080p x265/AC3 mkv）
+- **最新完成批次**：R4（v1.0.4：视频内双层 merge + diverse 人物优先对比 + 播放 404 修复），2026-09-17，tag `v1.0.4`
+- **下一批次**：用户复检（重处理 2-3 集看 identity 碎裂、对比页 diverse 体验、mkv 在线播放）；可选后续见 R4 交接记录"下一步入口"
+- **版本**：**v1.0.4**（git tag：… / v1.0.1 / v1.0.2 / v1.0.3 / v1.0.4）
+- **项目根**：`X:\Sophos`；测试片源 `\\Nas02\temp\Sophos_data`（HIMYM S01，1080p x265/AC3 mkv，即 Z:\Sophos_data 同一位置）
 
 ## 当前进行中
 
-无进行中开发项。待用户动作：①用 v1.0.3 重处理并复检评分页；②Docker 实机验收（M7 遗留）。
+无进行中开发项。待用户动作：①重处理 2-3 集复检 identity 碎裂与误合并；②对比页体验 diverse（默认策略）；③多集/长视频 mkv 播放主观体验复测（404 已修）。pytest 100 passed / frontend build ✓ / 浏览器 IAB x265 播放 ✓。
+
+---
+
+## 交接记录 — R4（2026-09-17，v1.0.4）
+
+### 背景（用户 R3 复检反馈 → PLAN_v1.0.4.md）
+
+三件事：①两两对比先追求**不同的人**比较（人物 > 视频 > 分差 > 随机）；②同一视频内同人碎成多 identity 需**适度合并**（但明确**不做跨视频合并**）；③修复在线播放 `Request failed with status code 404`。
+
+### 根因与定夺
+
+- **碎裂基线（T1）**：主库 E01-E16 共 321 identity，**~78% 单样本**（E14 37 中 26；E09 32 中 26）——合并 pass 值得强化，但 plan 原则"宁可少量重复，不可误合并"。
+- **播放 404 根因（T6，一次定位）**：`VideosView.open()` 用 `api.head('/api/videos/{id}/stream')` 预检流，axios 实例 `baseURL:'/api'` → 实际请求 **`/api/api/videos/...`** → StaticFiles fallback 404 → 弹窗被误杀报 "Request failed with status code 404"。`<video>` 本身与 MKV/HEVC/转码档无关。
+- **diverse 语义（ADR-019）**：跨视频同演员 pair 只降级不禁止（不建 global person、`pair_comparison` 表不变）；同帧共现 = 最高置信"不同人物"证据。
+
+### 落地内容
+
+- **T2 双层 merge（clustering.py + pipeline.py，ADR-018）**：第一层组间全样本均值余弦 ≥0.78 直接合并（沿 R1）；第二层 [0.72, 0.78) 谨慎合并须同时满足 双方 ≥2 干净样本 + 干净样本均值也过线 + 无同帧共现。**同帧共现（face.timestamp_sec 差 ≤0.5s）一票否决，优先级高于任何相似度**（强相似也禁）。配置：`SOPHOS_MERGE_REVIEW_THRESHOLD` / `SOPHOS_MERGE_COOCCUR_TOLERANCE_SEC`；job result 增 `groups_before_merge`；处理日志输出三层收敛链。
+- **T3/T4 diverse（pairs.py 重写 + faces API，ADR-019）**：`pick_pair(strategy='diverse')` 全候选排序（候选 ~n²/2，n 小）：`different_person_confidence`（同帧共现 1.0 > mean_embedding 余弦 ≤0.40 0.9 > 中间 0.5 > ≥0.60 0.1，缺失 0.5）→ 不同视频 → 分差+随机抖动(≤5 分)。similar 保留原语义：band 内先找高置信对、找不到回退原随机（轻度偏好）；random 不变。API 默认策略 similar→**diverse**。
+- **T7/T8 播放（videos.py / streamer.py，ADR-020）**：①列表/详情增 `stream_url`（后端唯一真源）；②404 分型 `VIDEO_NOT_FOUND` / `SOURCE_NOT_FOUND`；③**起播预检**：`next(gen)` 首块前失败 → 500 `STREAM_FAILED`(remux) / `TRANSCODE_FAILED`(transcode)，message 带 stderr 尾部（新 `streamer.StreamFailure` 携带 return_code/stderr_tail）；④ffmpeg 缺失 → 500 `FFMPEG_NOT_FOUND`（原误为 415）；⑤流中途失败 log.error 完整上下文（video_id/source/mode/cmd/return_code/stderr tail）；⑥前端：`player.src = row.stream_url`、**删 axios HEAD 探测**、`<video @error>` 按 MediaError.code 分提示（4=源文件不存在/3=解码失败）。
+- **前端**：PairView 加"人物优先对比（推荐）"radio（diverse 默认首位）；VideosView 上述改动；`npm run build` 通过。
+
+### 测试与验证
+
+- pytest **81 → 100 passed**。新增 19：merge 双层 5（谨慎合并 / 共现禁谨慎层 / **共现禁强相似层** / 干净样本数 / 干净均值口径）、diverse 8（T5 清单全覆盖 + API 默认策略 + **Tier B 跨视频优先于同视频未知**）、播放回归 6（stream_url 字段 / 404 分型 / **SPA fallback 不捕获 /api** / mp4 h264+aac direct / remux 失败 STREAM_FAILED / transcode 失败 TRANSCODE_FAILED）。
+- 前置回归发现并修正一个排序边界：人物证据未知时，不能用 0.5 数值置信度压过视频差异；diverse 现明确 Tier A（不同人物）> Tier B（不同视频）> Tier C（剩余），各层内再按分数接近+随机抖动。前端 build 仍通过。
+- 实机（真实库 uvicorn:8030）：videos 列表 stream_url ✓；E11（hevc/eac3）stream → 200 + fMP4 + `X-Sophos-Stream-Mode: transcode` ✓；`/api/videos/9999/stream` → JSON `VIDEO_NOT_FOUND` ✓；diverse 连续 30 对：同帧共现同视频 12 + 跨视频 18、无重复 ✓（探针产生的 30 条 pair_comparison 已从真实库清除）。
+- **浏览器实机（IAB）**：视频库点击 E11 → 弹窗显示"转码播放中，首次加载稍慢"，原生 `<video>` 的 `src=/api/videos/11/stream`，`readyState=4`、`currentTime=5.42s`、`duration=9.26s`、`paused=false`、`error=null`；对比页默认 radio **"人物优先对比（推荐）"** [checked]，A/B 成功渲染。播放截图存档于本会话 artifacts。
+
+### 已知问题与未尽事宜
+
+- 谨慎层要求双方 ≥2 干净样本 → **单样本 identity 碎片仍不合并**（基线 78% 单样本大多是暗光小脸，0.72 区间单样本证据不足，属 plan 预期取舍）；用户复检若嫌碎，优先调 `SOPHOS_MERGE_REVIEW_THRESHOLD`（降到 ~0.68）而非放宽共现。
+- 重处理才生效：旧 identity 是旧 merge 口径产物；存在用户评分的视频拒绝自动重处理（保护数据），需手动清评分。
+- diverse 排序为 Tier A/B/C 确定性分层（同层抖动 ≤5 分），极端情况下连续对可能集中在同一集的高置信对上——属"人物优先"设计语义。
+- 转码仍是实时管道无缓存（plan 明确不做）；长视频 seek 体验受 fMP4 分段限制。浏览器 IAB 已验证 E11 x265/eac3 MKV 正常播放（readyState=4、currentTime 推进、无 MediaError），剩余是用户对多集/长视频的主观体验复检。
+
+### 下一步入口
+
+1. 用户复检：WebUI 重处理 2-3 集（如 E01/E09/E14）→ 面容库看"同人卡片"是否减少、无 Robin/Lily 误合并；对比页直接体验 diverse 默认；视频库点行播放 mkv。
+2. 阈值入口（.env）：`SOPHOS_MERGE_REVIEW_THRESHOLD`（嫌碎→0.70~0.68）/ `SOPHOS_MERGE_COOCCUR_TOLERANCE_SEC`（抽帧间隔 2s 下的同帧容差 0.5s 合理）/ `SOPHOS_PAIR_SIM_CLEARLY_DIFFERENT` / `SOPHOS_PAIR_SIM_LIKELY_SAME`（diverse 人物判定松紧）。
+3. 若 pairs 需要更多随机性：`pairs.py DEFAULT_JITTER`（现 5 分）。
+4. PLAN §27 验收抽样（50-100 对统计三类占比）可重复 `_r4_diverse_probe.py` 模式（已删，git 历史可考）；PLAN §29 出口清单见 DEVELOPMENT_PLAN R4 节。
 
 ---
 

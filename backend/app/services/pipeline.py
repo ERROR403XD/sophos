@@ -285,6 +285,7 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
 
         n_identities = 0
         dropped_gender_groups = 0
+        groups_before_merge = 0
         if samples:
             embs = np.stack([s.embedding for s in samples])
             # R1 流水线顺序（ADR-014）：聚类 → 性别裁决 → 合并 pass → 修剪/入库
@@ -292,7 +293,18 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
             n_after_cluster = len(groups)
             groups = _gender_filter(groups, samples)
             dropped_gender_groups = n_after_cluster - len(groups)
-            groups = merge_groups(embs, groups, threshold=settings.merge_threshold)
+            # R4(P1)：双层 merge（高置信直接 + 中等相似谨慎）+ 同帧共现一票否决；
+            # 性别一致性由上游性别裁决保证，此处传干净掩码与时间戳供谨慎层校验
+            groups_before_merge = len(groups)
+            groups = merge_groups(
+                embs, groups, threshold=settings.merge_threshold,
+                review_threshold=settings.merge_review_threshold,
+                cooccur_tolerance=settings.merge_cooccur_tolerance_sec,
+                sample_clean=[_is_clean(s) for s in samples],
+                sample_timestamps=[s.timestamp_sec for s in samples])
+            log.info("video %s clustering: %d groups -> gender-filter %d -> "
+                     "merge %d (layered)", video.id, n_after_cluster,
+                     groups_before_merge, len(groups))
             # R3：帧保留到入库后（缩略图人像取景需原始帧），finally 统一清理
             n_identities = _persist_groups(
                 session, video, samples, groups,
@@ -307,7 +319,8 @@ def _process_video(session: Session, engine: FaceEngine, video: Video) -> dict:
     session.commit()
     aggregator.recompute_video(session, video.id)  # 滚动更新视频-分数对照表
     return {"identities": n_identities, "samples": len(samples),
-            "gender_rejected_groups": dropped_gender_groups}
+            "gender_rejected_groups": dropped_gender_groups,
+            "groups_before_merge": groups_before_merge}
 
 
 def process_handler(session: Session, job: Job, params: dict) -> None:

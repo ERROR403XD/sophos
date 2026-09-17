@@ -71,16 +71,17 @@
 
 ### 3.2 面容库的组织
 - **MVP：面容按"视频内"聚类**，即 `face_identity` 隶属唯一 `video_id`（满足"一个视频形成多张明显区别的面容"）。
-- 跨视频同人合并（全局人物库）列为**扩展项**（见 §6），接口上以 `identity_id` 为评分单元即可平滑支持。
-- **R1 处理顺序（ADR-014，P1/P2/P3）**：
+- **R4 重申不做跨视频同人合并**（PLAN_v1.0.4 §0-§1，ADR-019）：同一演员在不同视频是两个 identity 属预期；全局人物库（global_person / 增量重关联 / 误合并拆分 / 评分迁移）复杂度远超审美训练收益，扩展项冻结。
+- **R1 处理顺序（ADR-014，P1/P2/P3；R4 合并 pass 强化 ADR-018）**：
   ```
   检测 → 样本级门控（尺寸/截断/质量门/姿态）→ 全部候选样本 embed + 记录 fp/occlusion
        → Chinese Whispers 聚类 → identity 级性别裁决（组均值 ≥0.60，单样本 0.65）
-       → 合并 pass（组间余弦 ≥0.78，防同人碎裂）→ 样本修剪（top-16 干净→正面→高质量）
+       → 双层合并 pass（ADR-018）→ 样本修剪（top-16 干净→正面→高质量）
        → rep 优选（干净 > frontal > near > side，同级比 quality）→ 入库
   ```
   样本级管"这张脸能不能作为证据"，identity 级管"这个人算不算女性/是否带遮挡"；
   `mean_embedding` 只用干净样本（遮挡特征隔离），全遮挡 identity 置空并剔出训练。
+- **R4 双层合并（ADR-018）**：第一层组间全样本均值余弦 ≥ `merge_threshold`(0.78) 直接合并（沿 R1）；第二层 `[merge_review_threshold`(0.72)`， 0.78)` 谨慎合并，须同时满足 双方 ≥2 干净样本、干净样本均值也过线、**无同帧共现**（`face.timestamp_sec` 差 ≤ 容差 0.5s，一票否决且优先级高于任何相似度——同框必为两人）。原则：宁可留少量重复 identity，不把不同的人合成一个；性别一致性由上游裁决保证。
 
 ### 3.3 评分与滚动更新触发点
 `video_score` / `face_score` 的更新时机：
@@ -108,6 +109,7 @@
   **客户端断开时终止 ffmpeg 子进程**（生成器 close → finally kill）；并发受
   `SOPHOS_TRANSCODE_MAX_CONCURRENCY`（默认 1）限流；`SOPHOS_TRANSCODE_ENABLED=false` 回退 415。
 - 已知限制：重封装无真 Range，超长视频拖动体验一般（fMP4 分段缓解）；转码缓存列为后续可选。
+- **R4（ADR-020）**：①`GET /api/videos`/`/{id}` 下发 `stream_url`，前端原生 `<video>` 播放、禁用 axios 探测媒体（axios baseURL 二次前缀曾致 404——"在线播放 404"根因）；②404 分型 `VIDEO_NOT_FOUND`/`SOURCE_NOT_FOUND`；③remux/transcode **起播预检**（首个输出块前失败 → 500 `STREAM_FAILED`/`TRANSCODE_FAILED` + stderr 尾部；中途失败记完整上下文日志），ffmpeg 缺失 → `FFMPEG_NOT_FOUND`；④`/api/*` 先于 SPA fallback 注册（回归测试覆盖）。
 
 ### 3.6 训练闭环（M6）——绝对评分分支
 - 训练数据：identity 级样本（代表帧 embedding + base_score + quality）为 X；标签统一映射 0-100（1-10 打分 → `(v-1)/9*100`；好评→100 / 差评→10；具体映射 M6 定稿，见 DECISIONS ADR-008）。
@@ -115,12 +117,16 @@
 - 触发：手动按钮 + 每新增 N 条评分自动（默认 30，可配）。
 - 版本化发布：holdout 指标（MAE/R²）达标才允许"启用"；未启用时个性化分为空，回退基础分。
 
-### 3.7 对比评分（pairwise，与 §3.6 并行的偏好来源，ADR-013）
+### 3.7 对比评分（pairwise，与 §3.6 并行的偏好来源，ADR-013/019）
 - 形式：WebUI 同时给出 A/B 两张面容，用户点选"更好的一张"或跳过；结果存 `pair_comparison`（winner/loser identity 对，见 DATA_MODEL §2.9）。
-- 选对策略：默认优先在 base_score 接近（差值 ≤10，可配）且未对比过的 identity 对中随机，保证信息量；支持 `strategy=random` 纯随机。
+- 选对策略（R4 起）：
+  - **diverse（默认，ADR-019）**：人物优先的多样化对比，排序 = 明显不同人物 > 不同视频 > 分差小 > 随机抖动。`different_person_confidence` 为不落库的软信号：同帧共现 1.0 > embedding 余弦 ≤0.40 高置信不同 > 中间未知 > ≥0.60 很像（跨视频同演员降级不禁止，候选不足时仍可 fallback）。
+  - **similar**：base_score 接近（差值 ≤10，可配）优先，保留原语义，仅在相近候选中轻度偏向不同人物。
+  - **random**：纯随机，仅排除已对比对。
 - 训练接入（M6）：与绝对评分**共用同一打分头 f(x)**，pair 样本走 pairwise logistic 损失（RankNet/Bradley-Terry 式）：`P(i 胜出) = σ(f(x_i) − f(x_j))`；绝对评分样本走回归损失，两类样本联合训练（可加权）。
 - 不为单 identity 维护 Elo 分（避免双分数体系）；训练前的 UI 排序仍用 base_score。
 - 触发滚动更新：新对比结果入库 → 受影响 identity/video 标记 dirty（同 §3.3）。
+- R4 明确：diverse 不修改 `pair_comparison` 数据模型，不建立跨视频人物关系（§3.2）。
 
 ## 4. 部署视图（M7 落地）
 
@@ -158,8 +164,7 @@ data/
 
 | 扩展 | 预留方式 |
 |---|---|
-| 跨视频人物合并（全局人物库） | identity 结构与 API 不变，增加全局 merge 层 |
+| 跨视频人物合并（全局人物库） | **R4 冻结（ADR-019）**：收益不抵复杂度，跨视频同人以多 identity 共存为预期语义 |
 | GPU 推理 | onnxruntime-gpu 换包即可，provider 可配 |
-| mkv/avi 在线播放 | streamer 增加转码后端（fMP4/HLS） |
 | 场景检测抽帧（替代固定间隔） | frame_sampler 增加策略参数 |
 | 多用户 | user_rating 增加 user 维度（当前单用户） |

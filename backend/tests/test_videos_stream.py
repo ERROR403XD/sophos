@@ -140,3 +140,81 @@ def test_stream_mode_field_in_list(client, db, tmp_path):
     row = next(i for i in items if i["id"] == v.id)
     assert row["stream_mode"] == "unsupported"  # 假文件：探测失败且容器不在白名单
     assert row["dir_path"] == str(mkv.parent)
+
+
+# ---------------- R4(P3)：stream_url 契约 + 错误分型 + 路由优先级（ADR-020） ----------------
+
+def test_stream_url_in_list_and_detail(client, db, video_file):
+    """列表/详情下发 stream_url（后端是 stream endpoint 唯一真源，PLAN §22）。"""
+    f, content = video_file
+    v = _add_video(db, f, "movie.mp4", len(content))
+    detail = client.get(f"/api/videos/{v.id}").json()
+    assert detail["stream_url"] == f"/api/videos/{v.id}/stream"
+    items = client.get("/api/videos").json()["items"]
+    assert all(i["stream_url"] == f"/api/videos/{i['id']}/stream" for i in items)
+
+
+def test_stream_404_typed_codes(client, db, tmp_path):
+    """404 分型：库中无 id → VIDEO_NOT_FOUND；源文件丢失 → SOURCE_NOT_FOUND。"""
+    r = client.get("/api/videos/9999/stream")
+    assert r.status_code == 404
+    assert r.json()["code"] == "VIDEO_NOT_FOUND"
+
+    mp4 = tmp_path / "gone.mp4"
+    mp4.write_bytes(b"y" * 16)
+    v = _add_video(db, mp4, "gone.mp4", 16)
+    mp4.unlink()
+    r = client.get(f"/api/videos/{v.id}/stream")
+    assert r.status_code == 404
+    assert r.json()["code"] == "SOURCE_NOT_FOUND"
+
+
+def test_stream_api_route_beats_spa_fallback(client, db):
+    """/api/* 优先于 StaticFiles(html=True)：stream 404 必须是后端 JSON 分型，
+    不能被 SPA fallback 当作不存在的静态资源返回 HTML（PLAN §24 回归）。"""
+    r = client.get("/api/videos/9999/stream")
+    assert r.headers["content-type"].startswith("application/json")
+    assert r.json()["code"] == "VIDEO_NOT_FOUND"
+    assert "text/html" not in r.headers["content-type"]
+
+
+@pytest.mark.skipif(not FFMPEG, reason="ffmpeg not available")
+def test_stream_direct_mp4_h264_aac(client, db, tmp_path):
+    """MP4 h264/aac → direct 档（真 Range 文件直出）。"""
+    mp4 = tmp_path / "h264.mp4"
+    _synth(mp4, ["-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac"])
+    v = _add_video(db, mp4, "h264.mp4", mp4.stat().st_size)
+    r = client.get(f"/api/videos/{v.id}/stream")
+    assert r.status_code == 200
+    assert r.headers["x-sophos-stream-mode"] == "direct"
+    assert r.headers["content-type"].startswith("video/mp4")
+
+
+@pytest.mark.skipif(not FFMPEG, reason="ffmpeg not available")
+def test_stream_remux_failure_is_stream_failed(client, db, tmp_path):
+    """remux 起播即失败（损坏文件）→ 500 STREAM_FAILED（带 stderr），不再伪装。"""
+    mkv = tmp_path / "bad.mkv"
+    mkv.write_bytes(b"not a video at all" * 10)
+    v = _add_video(db, mkv, "bad.mkv", mkv.stat().st_size)
+    v.vcodec, v.acodec = "h264", "aac"  # 伪造探测结果 → decide_mode=remux
+    db.commit()
+    r = client.get(f"/api/videos/{v.id}/stream")
+    assert r.status_code == 500
+    body = r.json()
+    assert body["code"] == "STREAM_FAILED"
+    assert body["message"]  # stderr 尾部可读
+
+
+@pytest.mark.skipif(not FFMPEG, reason="ffmpeg not available")
+def test_stream_transcode_failure_is_transcode_failed(client, db, tmp_path):
+    """transcode 起播即失败 → 500 TRANSCODE_FAILED。"""
+    mkv = tmp_path / "bad2.mkv"
+    mkv.write_bytes(b"junk data" * 100)
+    v = _add_video(db, mkv, "bad2.mkv", mkv.stat().st_size)
+    v.vcodec, v.acodec = "hevc", "ac3"  # → transcode 档
+    db.commit()
+    r = client.get(f"/api/videos/{v.id}/stream")
+    assert r.status_code == 500
+    assert r.json()["code"] == "TRANSCODE_FAILED"

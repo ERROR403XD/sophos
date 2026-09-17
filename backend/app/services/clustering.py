@@ -1,11 +1,13 @@
-"""视频内人脸聚类（M3 实现）。
+"""视频内人脸聚类（M3 实现；R4 强化合并 pass，ADR-018）。
 
-设计（docs/ARCHITECTURE.md §3.2、ADR-007）：
-- 单位：同一 video 内的女性人脸 embedding（MVP 不做跨视频合并）
+设计（docs/ARCHITECTURE.md §3.2、ADR-007/018）：
+- 单位：同一 video 内的女性人脸 embedding（MVP 不做跨视频合并，R4 重申不做）
 - 算法：Chinese Whispers（余弦相似度 ≥ 阈值建边，随机序迭代分配邻居主流标签）；
   样本量小（单视频人脸数通常 <10³），实现简单、不过度链接（优于单链 union-find）
 - 产出：分组（每组为样本下标），由调用方写 face_identity 并选代表帧
   （组内 quality_score 最高样本）
+- R4：merge pass 双层判定（高置信直接合并 / 中等相似谨慎合并）+ 同帧共现
+  一票否决（PLAN_v1.0.4 §2-§6）
 """
 from __future__ import annotations
 
@@ -56,30 +58,83 @@ def cluster_embeddings(embs: np.ndarray, threshold: float = 0.68,
     return [sorted(g) for g in groups.values()]
 
 
-def merge_groups(embs: np.ndarray, groups: list[list[int]], threshold: float = 0.78,
-                 max_rounds: int = 10) -> list[list[int]]:
-    """聚类后合并 pass（R1/P3，ADR-014）：组间 mean_embedding 余弦 ≥ threshold 的组合并。
+def _cooccurs(ts_a: np.ndarray, ts_b: np.ndarray, tolerance: float) -> bool:
+    """两组样本是否存在同帧共现（任意样本时间差 ≤ tolerance）。
 
-    同一人因侧脸/光线碎成多个 identity 的兜底。约定：
-    - 只在**组均值级**贪心合并（非样本链式），显著高于聚类阈值（默认 0.78）防过合；
-    - 每轮取相似度最高的一对合并（样本并集），合并后组均值变化 → 重算，迭代至无合并；
-    - 阈值可配（SOPHOS_MERGE_THRESHOLD），过合风险靠人工抽检把关。
+    R4(P1)：同一时刻同框的两组 face 几乎必为两个不同的人——共现是禁止合并的
+    一票否决证据，优先级高于任何 embedding 相似度（PLAN_v1.0.4 §5）。
+    """
+    for ta in ts_a:
+        for tb in ts_b:
+            if abs(float(ta) - float(tb)) <= tolerance:
+                return True
+    return False
+
+
+def merge_groups(embs: np.ndarray, groups: list[list[int]], threshold: float = 0.78,
+                 max_rounds: int = 10, review_threshold: float = 0.0,
+                 cooccur_tolerance: float = 0.5,
+                 sample_clean=None, sample_timestamps=None) -> list[list[int]]:
+    """聚类后合并 pass（R1/P3 引入，R4 强化为双层判定，ADR-018）。
+
+    第一层 高置信直接合并：组间全样本 mean_embedding 余弦 ≥ threshold
+    （沿用 R1 行为，默认 0.78）。
+
+    第二层 中等相似谨慎合并（review_threshold=0 时关闭）：
+    review_threshold ≤ 余弦 < threshold，且同时满足辅助条件才合并：
+    - 两组都 ≥2 个干净样本（非遮挡，"多个稳定样本"）；
+    - 两组的干净样本均值余弦也 ≥ review_threshold（均值由非遮挡样本产生）；
+    - 两组无同帧共现（一票否决，与相似度无关）。
+    原则（PLAN §3）：宁可留下少量重复 identity，不能把不同的人合成一个人。
+    性别一致性不在此重复校验——pipeline 中 merge 恒在 identity 级性别裁决之后。
+
+    - 只在组均值级贪心合并（非样本链式）；每轮取可合并对中相似度最高的一对
+      （样本并集），合并后组均值变化 → 重算，迭代至无合并；
+    - sample_clean / sample_timestamps：与 groups 下标对齐的样本级数组
+      （干净掩码 / 时间戳秒），由 pipeline 从 FaceSample 提供；单测可省略
+      （省略时视为全部干净、无时间戳=无共现证据）。
     """
     merged = [list(g) for g in groups]
     if len(merged) <= 1:
         return merged
     E = np.asarray(embs, dtype=np.float32)
+    clean_of = [g if sample_clean is None else
+                [i for i in g if sample_clean[i]] for g in merged]
+    ts_of = ([np.asarray([sample_timestamps[i] for i in g])
+              if sample_timestamps is not None else None for g in merged])
     for _ in range(max_rounds):
         means = np.stack([E[g].mean(axis=0) for g in merged])
         sim = cosine_matrix(means)
         n = len(merged)
-        best_i, best_j, best_s = -1, -1, threshold
+        best_i, best_j, best_s = -1, -1, -1.0
         for i in range(n):
             for j in range(i + 1, n):
-                if sim[i, j] > best_s:
-                    best_s, best_i, best_j = float(sim[i, j]), i, j
+                s = float(sim[i, j])
+                layer2 = review_threshold > 0 and review_threshold <= s < threshold
+                if s < threshold and not layer2:
+                    continue
+                if (ts_of[i] is not None
+                        and _cooccurs(ts_of[i], ts_of[j], cooccur_tolerance)):
+                    continue  # 同帧共现 → 禁止合并（即使 embedding 很高）
+                if layer2:
+                    ci, cj = clean_of[i], clean_of[j]
+                    if len(ci) < 2 or len(cj) < 2:
+                        continue  # 谨慎层要求双方都有多个稳定干净样本
+                    mi, mj = E[ci].mean(axis=0), E[cj].mean(axis=0)
+                    denom = float(np.linalg.norm(mi) * np.linalg.norm(mj))
+                    if denom < 1e-9 or float(mi @ mj) / denom < review_threshold:
+                        continue
+                if s > best_s:
+                    best_s, best_i, best_j = s, i, j
         if best_i < 0:
             break
         merged[best_i] = merged[best_i] + merged[best_j]
         del merged[best_j]
+        # 合并后重算两层的辅助信息（clean 下标 / 时间戳随组并集）
+        clean_of[best_i] = (merged[best_i] if sample_clean is None else
+                            [i for i in merged[best_i] if sample_clean[i]])
+        ts_of[best_i] = (np.asarray([sample_timestamps[i] for i in merged[best_i]])
+                         if sample_timestamps is not None else None)
+        del clean_of[best_j]
+        del ts_of[best_j]
     return [sorted(g) for g in merged]

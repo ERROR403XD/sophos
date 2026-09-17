@@ -59,6 +59,7 @@
         </el-tag>
       </div>
       <video v-if="player.src" :src="player.src" controls autoplay
+             @error="onVideoError"
              style="width:100%; max-height:70vh; background:#000"></video>
     </el-dialog>
   </div>
@@ -126,20 +127,22 @@ async function load() {
 async function open(row) {
   player.title = row.filename
   player.mode = row.stream_mode || ''
-  player.src = `/api/videos/${row.id}/stream`
+  // R4(ADR-020)：stream URL 由后端统一下发；媒体请求交给浏览器原生 <video>，
+  // 不再用 axios 探测（baseURL 双前缀曾把探测打成 /api/api/... → 404）
+  player.src = row.stream_url || `/api/videos/${row.id}/stream`
   player.open = true
   if (player.mode === 'unsupported') {
     ElMessage.warning('该视频编码/格式不支持在线播放（容器探测失败或转码已关闭）')
     closePlayer()
-    return
   }
-  // 探测流可用性（容器不存在/权限等）
-  try {
-    await api.head(player.src)
-  } catch (e) {
-    ElMessage.error(errText(e) || '视频流不可用')
-    closePlayer()
-  }
+}
+
+function onVideoError(e) {
+  const code = e?.target?.error?.code
+  const reason = code === 4 ? '源文件不存在或不可读'
+    : code === 3 ? '解码失败（编码不支持）' : '未知错误'
+  ElMessage.error(`视频播放失败：${reason}`)
+  closePlayer()
 }
 
 function closePlayer() {

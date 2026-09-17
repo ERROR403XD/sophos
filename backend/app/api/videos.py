@@ -1,7 +1,15 @@
-"""视频列表 / 详情 / Range 流式播放（M2；R1 增 library 筛选 + 播放三档 ADR-015）。
+"""视频列表 / 详情 / Range 流式播放（M2；R1 三档 ADR-015；R4 stream_url 契约 + 错误码分类 ADR-020）。
 
 分数字段由 M4 的 aggregator 填充；当前 LEFT JOIN video_score 返回 null。
+
+R4（ADR-020）：
+- 列表/详情返回 stream_url（后端是 stream endpoint 的唯一真源，前端不再自行拼接）；
+- 404 分型：VIDEO_NOT_FOUND（库中无此 id）/ SOURCE_NOT_FOUND（源文件已不存在）；
+- ffmpeg 未安装 → FFMPEG_NOT_FOUND（500）；remux/transcode 起播即失败 →
+  STREAM_FAILED / TRANSCODE_FAILED（500，带 stderr 尾部）；流中途失败记录完整
+  上下文日志（video_id/source/mode/cmd/return_code/stderr tail）。
 """
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,6 +23,8 @@ from app.db.session import get_db
 from app.services import streamer
 
 router = APIRouter(prefix="/videos", tags=["videos"])
+
+log = logging.getLogger("sophos.videos")
 
 SORTABLE = {
     "final_score": VideoScore.final_score,
@@ -48,6 +58,8 @@ def _item(video: Video, score: VideoScore | None) -> dict:
         "identity_count": video.identity_count,
         "stream_mode": streamer.decide_mode(
             video.path, video.vcodec, video.acodec, settings.transcode_enabled),
+        # R4(ADR-020)：stream URL 由后端统一下发（前端不自行拼接）
+        "stream_url": f"/api/videos/{video.id}/stream",
         "updated_at": video.updated_at,
         **_score_payload(score),
     }
@@ -99,23 +111,24 @@ def get_video(video_id: int, db: Session = Depends(get_db)) -> dict:
     video = db.get(Video, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail={
-            "code": "NOT_FOUND", "message": f"video {video_id} not found",
+            "code": "VIDEO_NOT_FOUND", "message": f"video {video_id} not found",
         })
     return _item(video, db.get(VideoScore, video_id))
 
 
 @router.get("/{video_id}/stream")
 def stream_video(video_id: int, db: Session = Depends(get_db)):
-    """播放三档自动选择（ADR-015）：direct / remux / transcode / 415。"""
+    """播放三档自动选择（ADR-015）；R4 错误分型 + 起播预检（ADR-020）。"""
     video = db.get(Video, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail={
-            "code": "NOT_FOUND", "message": f"video {video_id} not found",
+            "code": "VIDEO_NOT_FOUND", "message": f"video {video_id} not found",
         })
     p = Path(video.path)
     if not p.is_file():
         raise HTTPException(status_code=404, detail={
-            "code": "FILE_MISSING", "message": "source file not found on disk",
+            "code": "SOURCE_NOT_FOUND",
+            "message": "source video file no longer exists",
         })
 
     # 编码缺失（旧数据/扫描期探测失败）→ 播放期再试并回写
@@ -145,11 +158,38 @@ def stream_video(video_id: int, db: Session = Depends(get_db)):
             mode, str(p), ffmpeg_exe=settings.ffmpeg_exe,
             preset=settings.transcode_preset)
     except RuntimeError as exc:
-        raise HTTPException(status_code=415, detail={  # noqa: B904
-            "code": "FORMAT_UNSUPPORTED",
+        # ffmpeg 可执行文件缺失：服务端配置问题（R4：不再是 415/404 语义）
+        raise HTTPException(status_code=500, detail={  # noqa: B904
+            "code": "FFMPEG_NOT_FOUND",
             "message": f"cannot stream: {exc}",
         })
-    gen = streamer.iter_ffmpeg_pipe(cmd)
+
+    fail_code = "TRANSCODE_FAILED" if mode == "transcode" else "STREAM_FAILED"
+    gen = streamer.iter_ffmpeg_pipe(cmd, mode)
+    try:
+        first = next(gen, None)  # 起播预检：首块产出前失败 → 可转真实 HTTP 错误
+    except streamer.StreamFailure as exc:
+        log.error("stream start failed: video_id=%s source=%s mode=%s "
+                  "return_code=%s stderr_tail=%s cmd=%s",
+                  video_id, video.path, mode, exc.return_code,
+                  exc.stderr_tail.strip().replace("\n", " | "), cmd)
+        raise HTTPException(status_code=500, detail={  # noqa: B904
+            "code": fail_code,
+            "message": f"{mode} failed: {exc.stderr_tail.strip()[-300:] or exc}",
+        })
+
+    def _chained():
+        try:
+            yield first
+            yield from gen
+        except streamer.StreamFailure as exc:
+            # 响应头已发出（200），无法改状态码：记录完整上下文供定位
+            log.error("stream interrupted: video_id=%s source=%s mode=%s "
+                      "return_code=%s stderr_tail=%s cmd=%s",
+                      video_id, video.path, mode, exc.return_code,
+                      exc.stderr_tail.strip().replace("\n", " | "), cmd)
+            raise
+
     from fastapi.responses import StreamingResponse
-    return StreamingResponse(gen, media_type="video/mp4",
+    return StreamingResponse(_chained(), media_type="video/mp4",
                              headers=streamer.stream_mode_header(mode))

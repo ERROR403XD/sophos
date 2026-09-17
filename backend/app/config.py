@@ -37,9 +37,16 @@ class Settings(BaseSettings):
     min_quality: float = 0.30                # 样本质量门（R3 v3：清晰度×尺寸×曝光×对比度四因子；宁缺毋滥）
     max_yaw_deg: float = 80.0                # 姿态剔除阈值：只剔极端角度（probe_pose.py 定标后可调）
     max_pitch_deg: float = 40.0
-    merge_threshold: float = 0.78            # 聚类后合并 pass 的组间余弦阈值（防碎片化）
+    merge_threshold: float = 0.78            # 聚类后合并 pass 的组间余弦阈值（防碎片化；R4 第一层"高置信直接合并"）
+    merge_review_threshold: float = 0.72     # R4 第二层"中等相似谨慎合并"下限：[review, merge_threshold) 区间
+                                             # 须同时满足 双方≥2 干净样本、干净均值也过线、无同帧共现（宁可碎片不过合）
+    merge_cooccur_tolerance_sec: float = 0.5 # R4 同帧共现判定时间容差：两组样本时间差 ≤ 此值视为同框 → 禁止合并
     max_samples_per_identity: int = 16       # mean_embedding 参与样本上限（修剪近重复帧）
     allow_side_rep: bool = False             # R2：rep 为侧脸（yaw>45°）的 identity 不入评分库（用户验收反馈）
+
+    # ---- R4(P2)：diverse pair 选择（仅排序信号，不落库、不产生人物关系） ----
+    pair_sim_clearly_different: float = 0.40  # mean_embedding 余弦低于此值 → 明显不同人物（高置信）
+    pair_sim_likely_same: float = 0.60        # 高于此值 → 很像/可能同一人（跨视频同人，降级不禁止）
 
     # ---- R2：CLIP 第二意见（性别一致同意 + 侧脸剔除；模型由 scripts/export_clip_gender.py 生成） ----
     clip_enabled: bool = True                # 模型文件缺失时自动降级为仅 genderage（警告一次）

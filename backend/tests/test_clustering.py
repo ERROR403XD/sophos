@@ -77,3 +77,92 @@ def test_merge_groups_idempotent_and_empty():
     again = merge_groups(embs, once, threshold=0.78)
     assert once == again == [[0, 1]]
     assert merge_groups(np.zeros((0, 4), dtype=np.float32), []) == []
+
+
+# ---------------- R4(P1)：双层 merge + 同帧共现否决（ADR-018） ----------------
+
+def _unit(v):
+    v = np.asarray(v, dtype=np.float32)
+    return v / np.linalg.norm(v)
+
+
+def test_merge_layer2_cautious_merges_fragments():
+    """谨慎层：组均值余弦落在 [0.72, 0.78)，双方多个干净样本且无共现 → 合并。"""
+    a = _cluster([1, 0, 0, 0], 3, seed=31)                       # 组均值方向 x
+    b = _cluster([0.75, 0.6614, 0, 0], 2, seed=32)               # 与 a 余弦 ≈0.75
+    c = _cluster([0, 0, 1, 0], 3, seed=33)
+    embs = np.vstack([a, b, c])
+    groups = [[0, 1, 2], [3, 4], [5, 6, 7]]
+    # review_threshold=0（旧口径）→ 不合并
+    assert len(merge_groups(embs, groups, threshold=0.78)) == 3
+    # R4 谨慎层 → a+b 合并
+    merged = merge_groups(embs, groups, threshold=0.78, review_threshold=0.72)
+    assert len(merged) == 2
+    assert set(next(g for g in merged if 0 in g)) == {0, 1, 2, 3, 4}
+
+
+def test_merge_cooccurrence_forbids_layer2():
+    """谨慎层：时间戳同帧重叠（|Δt| ≤ 容差）→ 禁止合并。"""
+    a = _cluster([1, 0, 0, 0], 3, seed=41)
+    b = _cluster([0.75, 0.6614, 0, 0], 2, seed=42)
+    embs = np.vstack([a, b])
+    groups = [[0, 1, 2], [3, 4]]
+    ts = [0.0, 2.0, 4.0, 3.9, 4.1]  # 样本 2（t=4）与样本 3/4（t≈4）同帧
+    merged = merge_groups(embs, groups, threshold=0.78, review_threshold=0.72,
+                          sample_timestamps=ts)
+    assert len(merged) == 2  # 仍为两组
+    # 同组内时间戳不重叠 → 恢复合并
+    ts_far = [0.0, 2.0, 4.0, 10.0, 12.0]
+    merged2 = merge_groups(embs, groups, threshold=0.78, review_threshold=0.72,
+                           sample_timestamps=ts_far)
+    assert len(merged2) == 1
+
+
+def test_merge_cooccurrence_forbids_even_strong_similarity():
+    """同帧共现一票否决优先于高置信层：余弦 ≈0.93 也不合并（PLAN §5）。"""
+    a = _cluster([1, 0, 0, 0], 3, seed=51)
+    b = _cluster([0.93, 0.36, 0, 0], 2, seed=52)  # 与 a 余弦 ≈0.93（强）
+    embs = np.vstack([a, b])
+    groups = [[0, 1, 2], [3, 4]]
+    assert len(merge_groups(embs, groups, threshold=0.78)) == 1  # 无时间戳：照常合并
+    ts = [0.0, 2.0, 4.0, 4.0, 6.0]
+    merged = merge_groups(embs, groups, threshold=0.78,
+                          sample_timestamps=ts)
+    assert len(merged) == 2  # 同帧共现 → 即使强相似也禁止
+
+
+def test_merge_layer2_requires_multiple_clean_samples():
+    """谨慎层：干净样本不足（单样本组 / 全遮挡组）→ 不合并。"""
+    a = _cluster([1, 0, 0, 0], 3, seed=61)
+    b = _cluster([0.75, 0.6614, 0, 0], 2, seed=62)
+    embs = np.vstack([a, b])
+    groups = [[0, 1, 2], [3, 4]]
+    # 组 b 仅 1 个干净样本（另一个被遮挡）→ 谨慎层条件不满足
+    clean = [True, True, True, False, True]
+    merged = merge_groups(embs, groups, threshold=0.78, review_threshold=0.72,
+                          sample_clean=clean)
+    assert len(merged) == 2
+    # 干净样本充足 → 合并
+    clean_ok = [True] * 5
+    merged2 = merge_groups(embs, groups, threshold=0.78, review_threshold=0.72,
+                           sample_clean=clean_ok)
+    assert len(merged2) == 1
+
+
+def test_merge_layer2_uses_clean_sample_means():
+    """谨慎层：干净样本均值不过线 → 拒绝（全样本均值过线也不行）。"""
+    a_dir = _unit([1, 0, 0, 0])
+    d1 = _unit([0.62, 0.7846, 0, 0])          # 与 a 余弦 0.62（干净均值，不过线）
+    d2 = _unit([0.92, 0.392, 0, 0])           # 与 a 余弦 0.92（被遮挡样本，拉高全样本均值）
+    embs = np.stack([a_dir, a_dir, a_dir, d1, d1, d2])
+    groups = [[0, 1, 2], [3, 4, 5]]
+    # 全样本均值余弦 ≈0.74 落入谨慎区间，但干净均值 0.62 < 0.72 → 拒绝
+    clean = [True, True, True, True, True, False]
+    merged = merge_groups(embs, groups, threshold=0.78, review_threshold=0.72,
+                          sample_clean=clean)
+    assert len(merged) == 2
+    # 对照：遮挡样本转干净后干净均值=全样本均值 ≈0.74 → 合并
+    clean_all = [True] * 6
+    merged2 = merge_groups(embs, groups, threshold=0.78, review_threshold=0.72,
+                           sample_clean=clean_all)
+    assert len(merged2) == 1

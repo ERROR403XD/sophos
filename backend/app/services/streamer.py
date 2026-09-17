@@ -112,6 +112,17 @@ _sem_lock = threading.Lock()
 _CHUNK = 64 * 1024
 
 
+class StreamFailure(RuntimeError):
+    """ffmpeg 管道失败（R4，ADR-020）：携带 return_code / stderr 尾部供 API 层
+    转为 STREAM_FAILED / TRANSCODE_FAILED 错误响应，不再伪装成 404/静默截断。"""
+
+    def __init__(self, message: str, return_code: int | None = None,
+                 stderr_tail: str = ""):
+        super().__init__(message)
+        self.return_code = return_code
+        self.stderr_tail = stderr_tail
+
+
 def _concurrency_semaphore() -> threading.Semaphore:
     from app.config import settings
 
@@ -145,12 +156,13 @@ def build_ffmpeg_cmd(mode: str, src: str | Path, ffmpeg_exe: str = "",
     return cmd
 
 
-def iter_ffmpeg_pipe(cmd: list[str]):
+def iter_ffmpeg_pipe(cmd: list[str], mode: str = "pipe"):
     """执行 ffmpeg 并逐块产出 stdout；受并发信号量限流。
 
     客户端断开 → Starlette 关闭生成器 → GeneratorExit → finally 终止子进程
     并释放信号量（防僵尸 ffmpeg 堆积）。stderr 落临时文件：不读会塞满管道
-    缓冲导致 ffmpeg 阻塞，失败时取出尾部用于诊断。
+    缓冲导致 ffmpeg 阻塞，失败时取出尾部用于诊断（R4：随 StreamFailure 抛出，
+    mode 参与 error code 语义：remux→STREAM_FAILED、transcode→TRANSCODE_FAILED）。
     """
     sem = _concurrency_semaphore()
     sem.acquire()
@@ -168,7 +180,8 @@ def iter_ffmpeg_pipe(cmd: list[str]):
                 if ret != 0:
                     errf.seek(0)
                     tail = errf.read()[-500:].decode("utf-8", errors="replace")
-                    raise RuntimeError(f"ffmpeg pipe failed (code {ret}): {tail}")
+                    raise StreamFailure(f"{mode} failed (code {ret}): {tail}",
+                                        return_code=ret, stderr_tail=tail)
             finally:
                 if proc.poll() is None:
                     proc.kill()

@@ -89,11 +89,16 @@ def list_faces(page: int = 1, page_size: int = 50, video_id: int | None = None,
 
 
 @router.get("/pair")
-def get_pair(strategy: str = "similar", db: Session = Depends(get_db)) -> dict:
-    """抽一对面容供两两对比（ADR-013）。无可比对时 404 NO_PAIR。"""
-    if strategy not in ("similar", "random"):
+def get_pair(strategy: str = "diverse", db: Session = Depends(get_db)) -> dict:
+    """抽一对面容供两两对比（ADR-013；R4 默认 diverse，ADR-019）。
+
+    - diverse：人物优先（明显不同人物 > 不同视频 > 分差小 > 随机）；
+    - similar：分差接近优先；random：随机。无可比对时 404 NO_PAIR。
+    """
+    if strategy not in ("diverse", "similar", "random"):
         raise HTTPException(status_code=400, detail={
-            "code": "INVALID_STRATEGY", "message": f"strategy must be similar|random: {strategy}"})
+            "code": "INVALID_STRATEGY",
+            "message": f"strategy must be diverse|similar|random: {strategy}"})
     picked = pick_pair(db, strategy=strategy)
     if picked is None:
         raise HTTPException(status_code=404, detail={

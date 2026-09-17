@@ -2,6 +2,7 @@
   <div style="text-align:center">
     <div style="margin-bottom:14px">
       <el-radio-group v-model="strategy" @change="load">
+        <el-radio-button value="diverse">人物优先对比（推荐）</el-radio-button>
         <el-radio-button value="similar">相似分对比（更有区分度）</el-radio-button>
         <el-radio-button value="random">随机对比</el-radio-button>
       </el-radio-group>
@@ -35,7 +36,7 @@ import { ElMessage } from 'element-plus'
 import { api, errText } from '../api'
 
 const pair = ref(null)
-const strategy = ref('similar')
+const strategy = ref('diverse')
 const loading = ref(true)
 const count = ref(0)
 
