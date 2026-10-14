@@ -24,9 +24,11 @@ def rating_stats(db: Session = Depends(get_db)) -> dict:
     ).all():
         histogram[str(value)] = count
 
-    unique_rated = db.execute(
-        select(func.count(func.distinct(UserRating.identity_id)))
-    ).scalar_one()
+    rated_identity_ids = set(db.execute(
+        select(UserRating.identity_id).where(UserRating.identity_id > 0)).scalars())
+    rated_analysis_ids = {-identity_id for identity_id in db.execute(
+        select(UserRating.identity_id).where(UserRating.identity_id < 0)).scalars()}
+    unique_rated = len(rated_identity_ids | rated_analysis_ids)
     pair_count = db.execute(select(func.count()).select_from(PairComparison)).scalar_one()
 
     return {

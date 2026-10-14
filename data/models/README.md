@@ -15,6 +15,11 @@
 | `headpose_resnet18.onnx` | R2 头部姿态（6DRepNet 系 ResNet-18，yaw/pitch/roll；治 5 点启发式对近全侧脸的低估） | GitHub `yakhyo/head-pose-estimation` release `weights/resnet18.onnx`（MIT，300W-LP 训练） | ✅ 已装（2026-09-16；E01 目检对拍：真侧脸 -58~71° 精准，启发式曾估 40°） |
 | `personalizer/v{n}.joblib` + `meta.json` | 个性化打分器（版本化） | 本项目训练产出 | M6 |
 
+2026-10-10 输入契约核验（H02，专用 Lena 图，不使用业务视频）：
+
+- `det_500m.onnx` SHA-256 `5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a`。当前输入为 RGB、letterbox 后 `/128`；与常见 `(x-127.5)/128` 对拍均能检测，最高置信度分别约 `0.8087/0.8110`，最优框差约 `0.68px`、关键点差约 `0.21px`。因上游源码当日不可达，未完成同版本源码级对拍，故暂不改已部署权重的输入分布。
+- `beauty_scut.onnx` SHA-256 `b87c138cd899f92e25b3f19af41756ebb293326d333299d8eb54ad4e5a01779f`。输入契约为 bbox 外扩 25%、短边 256、中心裁 224、RGB、ImageNet 归一化、float32 NCHW；输出单值 raw 后按 `[1,5]` 线性映射到 `[0,100]`。
+
 注意：
 - insightface 系模型为**非商业研究许可**。
 - 下载脚本国内网络优先走 curl（支持 HTTPS_PROXY）；手动下载地址：

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import BLOB, Float, ForeignKey, Index, Integer, Text
+from sqlalchemy import BLOB, Float, ForeignKey, Index, Integer, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -145,6 +145,406 @@ class PairComparison(Base):
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)
 
 
+class MediaSource(Base):
+    """S1：反馈主对象对应的媒体来源登记；当前先映射现有 Video 行。"""
+
+    __tablename__ = "media_source"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_type: Mapped[str] = mapped_column(Text, nullable=False, index=True)
+    legacy_video_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    location: Mapped[str] = mapped_column(Text, nullable=False)
+    available: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class SourceRevision(Base):
+    """S1：媒体内容 revision；legacy 指纹含 size/duration/编码，不伪造内容哈希。"""
+
+    __tablename__ = "source_revision"
+    __table_args__ = (
+        Index("ix_source_revision_source_current", "media_source_id", "is_current"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    media_source_id: Mapped[int] = mapped_column(
+        ForeignKey("media_source.id"), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    technical_json: Mapped[str] = mapped_column(Text, nullable=False)
+    previous_revision_id: Mapped[int | None] = mapped_column(Integer)
+    is_current: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class IdentityLineage(Base):
+    """S1：旧/新 identity 关系；只记录证据，不授权标签自动广播。"""
+
+    __tablename__ = "identity_lineage"
+    __table_args__ = (
+        Index("ix_identity_lineage_new_relation", "new_identity_id", "relation"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    old_identity_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    new_identity_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    relation: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_json: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class ExtractionRun(Base):
+    """S2：不可变 shadow 提取 generation；不替代现行主面容结果。"""
+
+    __tablename__ = "extraction_run"
+    __table_args__ = (
+        Index("ix_extraction_run_source_status", "source_revision_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_revision_id: Mapped[int] = mapped_column(
+        ForeignKey("source_revision.id"), nullable=False)
+    legacy_video_id: Mapped[int] = mapped_column(
+        ForeignKey("video.id"), nullable=False, index=True)
+    config_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    config_json: Mapped[str] = mapped_column(Text, nullable=False)
+    model_manifest: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="building", index=True)
+    checkpoint_json: Mapped[str | None] = mapped_column(Text)
+    result_summary: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
+
+
+class ShadowObservation(Base):
+    """S2：shadow 检测观察；只存稳定指标与受保护展示资产。"""
+
+    __tablename__ = "shadow_observation"
+    __table_args__ = (
+        Index("ix_shadow_observation_run_time", "run_id", "timestamp_sec"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("extraction_run.id"), nullable=False, index=True)
+    timestamp_sec: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_x1: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_y1: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_x2: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_y2: Mapped[float] = mapped_column(Float, nullable=False)
+    det_score: Mapped[float] = mapped_column(Float, nullable=False)
+    quality_score: Mapped[float | None] = mapped_column(Float)
+    pose_yaw: Mapped[float | None] = mapped_column(Float)
+    pose_pitch: Mapped[float | None] = mapped_column(Float)
+    pose_class: Mapped[str | None] = mapped_column(Text)
+    occlusion_score: Mapped[float | None] = mapped_column(Float)
+    clip_profile_prob: Mapped[float | None] = mapped_column(Float)
+    embedding: Mapped[bytes | None] = mapped_column(BLOB)
+    thumb_path: Mapped[str | None] = mapped_column(Text)
+    crop_hash: Mapped[str | None] = mapped_column(Text)
+    source_asset_hash: Mapped[str | None] = mapped_column(Text)
+    source_frame_width: Mapped[int | None] = mapped_column(Integer)
+    source_frame_height: Mapped[int | None] = mapped_column(Integer)
+    asset_x1: Mapped[float | None] = mapped_column(Float)
+    asset_y1: Mapped[float | None] = mapped_column(Float)
+    asset_x2: Mapped[float | None] = mapped_column(Float)
+    asset_y2: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class ShadowIdentity(Base):
+    """S2：shadow 视频内身份组；仅用于对照，不进入现行评分。"""
+
+    __tablename__ = "shadow_identity"
+    __table_args__ = (
+        Index("ix_shadow_identity_run", "run_id", "rank"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("extraction_run.id"), nullable=False, index=True)
+    n_samples: Mapped[int] = mapped_column(Integer, nullable=False)
+    rep_observation_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    mean_embedding: Mapped[bytes | None] = mapped_column(BLOB)
+    member_observation_ids: Mapped[str | None] = mapped_column(Text)
+    quality_status: Mapped[str] = mapped_column(Text, nullable=False)
+    rank: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class ShadowScoreRun(Base):
+    """S3：shadow 多帧基础评分与输入/模型 manifest 快照。"""
+
+    __tablename__ = "shadow_score_run"
+    __table_args__ = (
+        Index("ix_shadow_score_run_input_model", "extraction_run_id", "model_hash"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    extraction_run_id: Mapped[int] = mapped_column(
+        ForeignKey("extraction_run.id"), nullable=False, index=True)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    model_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    input_revision: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_schema: Mapped[str] = mapped_column(Text, nullable=False)
+    aggregation_version: Mapped[str] = mapped_column(Text, nullable=False)
+    manifest: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="building", index=True)
+    result_summary: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
+
+
+class ShadowObservationScore(Base):
+    """S3：一次 shadow 观察的 SCUT 原始/映射分缓存。"""
+
+    __tablename__ = "shadow_observation_score"
+    __table_args__ = (
+        Index("ix_shadow_observation_score_run_obs", "run_id", "observation_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("shadow_score_run.id"), nullable=False, index=True)
+    observation_id: Mapped[int] = mapped_column(
+        ForeignKey("shadow_observation.id"), nullable=False)
+    raw_score: Mapped[float] = mapped_column(Float, nullable=False)
+    score: Mapped[float] = mapped_column(Float, nullable=False)
+    crop_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class ShadowIdentityScore(Base):
+    """S3：shadow identity 的多帧聚合基础分；仅供候选评估。"""
+
+    __tablename__ = "shadow_identity_score"
+    __table_args__ = (
+        Index("ix_shadow_identity_score_run_identity", "run_id", "identity_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("shadow_score_run.id"), nullable=False, index=True)
+    identity_id: Mapped[int] = mapped_column(
+        ForeignKey("shadow_identity.id"), nullable=False)
+    raw_score: Mapped[float] = mapped_column(Float, nullable=False)
+    score: Mapped[float] = mapped_column(Float, nullable=False)
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    score_spread: Mapped[float] = mapped_column(Float, nullable=False)
+    detail_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class FeedbackSubject(Base):
+    """S1：显式反馈对象，替代负 ID 隐式类型；legacy 先映射 video identity。"""
+
+    __tablename__ = "feedback_subject"
+    __table_args__ = (
+        Index("ix_feedback_subject_type_legacy", "subject_type", "legacy_identity_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    subject_type: Mapped[str] = mapped_column(Text, nullable=False)
+    media_source_id: Mapped[int | None] = mapped_column(Integer)
+    legacy_identity_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    legacy_analysis_face_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class StimulusRevision(Base):
+    """S1：反馈发生时展示给用户的不可变刺激物。"""
+
+    __tablename__ = "stimulus_revision"
+    __table_args__ = (
+        Index("ix_stimulus_subject_hash", "subject_id", "content_hash"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    subject_id: Mapped[int] = mapped_column(
+        ForeignKey("feedback_subject.id"), nullable=False)
+    content_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    asset_location: Mapped[str | None] = mapped_column(Text)
+    generation_rule: Mapped[str] = mapped_column(Text, nullable=False)
+    available: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class FeedbackEvent(Base):
+    """S1：score/thumbs/pair 的不可变事件层；legacy 表仍是当前读写通道。"""
+
+    __tablename__ = "feedback_event"
+    __table_args__ = (
+        Index("uq_feedback_event_request_id", "request_id", unique=True),
+        Index("ix_feedback_event_subject_type", "subject_id", "event_type"),
+        Index("ix_feedback_event_created", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str | None] = mapped_column(Text)
+    event_type: Mapped[str] = mapped_column(Text, nullable=False)
+    event_value: Mapped[str] = mapped_column(Text, nullable=False)
+    subject_id: Mapped[int | None] = mapped_column(Integer)
+    stimulus_id: Mapped[int | None] = mapped_column(Integer)
+    other_subject_id: Mapped[int | None] = mapped_column(Integer)
+    other_stimulus_id: Mapped[int | None] = mapped_column(Integer)
+    legacy_rating_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    legacy_pair_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    replaces_event_id: Mapped[int | None] = mapped_column(Integer)
+    source: Mapped[str] = mapped_column(Text, nullable=False, default="legacy")
+    created_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class BlindAnnotationSession(Base):
+    """S4：独立偏好评估标注批次；不进入普通训练反馈通道。"""
+
+    __tablename__ = "blind_annotation_session"
+    __table_args__ = (
+        Index("ix_blind_annotation_session_status", "status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    strategy: Mapped[str] = mapped_column(Text, nullable=False)
+    requested_pairs: Mapped[int] = mapped_column(Integer, nullable=False)
+    manifest: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
+
+
+class BlindAnnotationPair(Base):
+    """S4：一次盲 A/B 展示及唯一答案；left/right 是实际展示顺序。"""
+
+    __tablename__ = "blind_annotation_pair"
+    __table_args__ = (
+        UniqueConstraint("session_id", "low_identity_id", "high_identity_id",
+                         name="uq_blind_annotation_pair_identity"),
+        Index("ix_blind_annotation_pair_session_status", "session_id", "status", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("blind_annotation_session.id"), nullable=False, index=True)
+    left_identity_id: Mapped[int] = mapped_column(
+        ForeignKey("face_identity.id"), nullable=False)
+    right_identity_id: Mapped[int] = mapped_column(
+        ForeignKey("face_identity.id"), nullable=False)
+    low_identity_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    high_identity_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    left_stimulus_id: Mapped[int | None] = mapped_column(
+        ForeignKey("stimulus_revision.id"))
+    right_stimulus_id: Mapped[int | None] = mapped_column(
+        ForeignKey("stimulus_revision.id"))
+    left_asset_version: Mapped[str | None] = mapped_column(Text)
+    right_asset_version: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    answer: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    answered_at: Mapped[str | None] = mapped_column(Text)
+
+
+class PreferenceEvaluationRun(Base):
+    """S4：独立偏好评估快照；只保存聚合指标，不回流训练。"""
+
+    __tablename__ = "preference_evaluation_run"
+    __table_args__ = (
+        Index("ix_preference_evaluation_run_status", "status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    evaluation_version: Mapped[str] = mapped_column(Text, nullable=False)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    model_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    pair_cutoff_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    input_revision: Mapped[str] = mapped_column(Text, nullable=False)
+    manifest: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="ready")
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class PreferenceEvaluationResult(Base):
+    """S4：单个实验的独立 pair 聚合结果。"""
+
+    __tablename__ = "preference_evaluation_result"
+    __table_args__ = (
+        UniqueConstraint("run_id", "experiment",
+                         name="uq_preference_evaluation_run_experiment"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("preference_evaluation_run.id"), nullable=False, index=True)
+    experiment: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    pair_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    correct_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    missing_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    accuracy: Mapped[float | None] = mapped_column(Float)
+    ci_low: Mapped[float | None] = mapped_column(Float)
+    ci_high: Mapped[float | None] = mapped_column(Float)
+    detail: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class FeatureCacheRun(Base):
+    """S4：SCUT penultimate 特征缓存；与基础分数离开运行耦合。"""
+
+    __tablename__ = "feature_cache_run"
+    __table_args__ = (
+        Index("ix_feature_cache_run_status", "status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    model_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    feature_schema: Mapped[str] = mapped_column(Text, nullable=False)
+    input_revision: Mapped[str] = mapped_column(Text, nullable=False)
+    expected_identities: Mapped[int] = mapped_column(Integer, nullable=False)
+    cached_identities: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="building")
+    result_summary: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
+
+
+class IdentityFeatureCache(Base):
+    """S4：identity 代表图的 512 维 SCUT penultimate 特征。"""
+
+    __tablename__ = "identity_feature_cache"
+    __table_args__ = (
+        UniqueConstraint("run_id", "identity_id",
+                         name="uq_identity_feature_cache_run_identity"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("feature_cache_run.id"), nullable=False, index=True)
+    identity_id: Mapped[int] = mapped_column(
+        ForeignKey("face_identity.id"), nullable=False)
+    feature: Mapped[BLOB] = mapped_column(BLOB, nullable=False)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class AnalysisFace(Base):
+    """外部分析结果中的可评分面容；分析不进入 Video/FaceIdentity 主库。"""
+
+    __tablename__ = "analysis_face"
+    __table_args__ = (
+        Index("ix_analysis_face_token_index", "token", "face_index"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    token: Mapped[str] = mapped_column(Text, nullable=False)
+    face_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    embedding: Mapped[bytes | None] = mapped_column(BLOB)
+    base_score: Mapped[float | None] = mapped_column(Float)
+    rep_quality: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
 class VideoScore(Base):
     __tablename__ = "video_score"
 
@@ -156,6 +556,64 @@ class VideoScore(Base):
     topk_detail: Mapped[str | None] = mapped_column(Text)  # JSON
     score_model_version: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
+
+
+class ScoreRun(Base):
+    """H05：一次可校验、可回退的评分发布快照。"""
+
+    __tablename__ = "score_run"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="building", index=True)
+    model_version: Mapped[str | None] = mapped_column(Text)
+    model_hash: Mapped[str | None] = mapped_column(Text)
+    feature_schema: Mapped[str | None] = mapped_column(Text)
+    label_schema: Mapped[str | None] = mapped_column(Text)
+    input_revision: Mapped[str] = mapped_column(Text, nullable=False)
+    aggregation_version: Mapped[str] = mapped_column(Text, nullable=False)
+    ranking_version: Mapped[str] = mapped_column(Text, nullable=False)
+    expected_identities: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_videos: Mapped[int] = mapped_column(Integer, nullable=False)
+    missing_reason: Mapped[str | None] = mapped_column(Text)
+    result_summary: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    activated_at: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
+
+
+class IdentityScoreRun(Base):
+    __tablename__ = "identity_score_run"
+    __table_args__ = (
+        Index("ix_identity_score_run_run_score", "run_id", "score"),
+    )
+
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("score_run.id"), primary_key=True)
+    identity_id: Mapped[int] = mapped_column(
+        ForeignKey("face_identity.id"), primary_key=True)
+    raw_score: Mapped[float | None] = mapped_column(Float)
+    score: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class VideoScoreRun(Base):
+    __tablename__ = "video_score_run"
+    __table_args__ = (
+        Index("ix_video_score_run_run_final", "run_id", "final_score"),
+    )
+
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("score_run.id"), primary_key=True)
+    video_id: Mapped[int] = mapped_column(
+        ForeignKey("video.id"), primary_key=True)
+    final_score: Mapped[float | None] = mapped_column(Float)
+    base_final: Mapped[float | None] = mapped_column(Float)
+    personalized_final: Mapped[float | None] = mapped_column(Float)
+    eligible_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    scored_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    detail: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
 
 
 class Job(Base):

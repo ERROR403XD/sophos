@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from app.db.migrations import NEW_COLUMNS, run_migrations
 from app.db.models import Base
+from app.db.models import IdentityScoreRun, ScoreRun, VideoScoreRun
 
 
 @pytest.fixture()
@@ -35,6 +36,11 @@ def old_schema_engine(tmp_path):
                 id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL,
                 n_samples INTEGER NOT NULL)
         """))
+        for table in ("feedback_subject", "feedback_event",
+                      "shadow_observation", "shadow_identity"):
+            cols = ", ".join(col for col, _ in NEW_COLUMNS[table])
+            conn.execute(text(
+                f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, {cols})"))
     return eng
 
 
@@ -45,7 +51,12 @@ def _columns(eng, table):
 
 def test_migrations_add_missing_columns(old_schema_engine):
     added = run_migrations(old_schema_engine)
-    assert added == sum(len(cols) for cols in NEW_COLUMNS.values()) + 1  # face(video_id, ts)
+    expected_s1_columns = sum(
+        len(NEW_COLUMNS[table]) for table in (
+            "feedback_subject", "feedback_event", "shadow_observation", "shadow_identity"))
+    # S1 表由 create_all 创建，此处的列迁移只覆盖真实存在的旧表。
+    assert added == (sum(len(cols) for cols in NEW_COLUMNS.values())
+                     - expected_s1_columns + 2)  # face(video_id, ts) 和 feedback_event(request_id) 索引
     for table, cols in NEW_COLUMNS.items():
         assert set(c for c, _ in cols) <= _columns(old_schema_engine, table)
 
@@ -101,6 +112,15 @@ def test_migrations_add_query_composite_indexes(tmp_path):
             "ix_face_identity_id_video_id"} <= names
 
 
+def test_fresh_schema_contains_score_run_tables(db):
+    """H05：新库创建可复用 run 表；旧读数字段仍保留为兼容发布层。"""
+    tables = {ScoreRun.__tablename__, IdentityScoreRun.__tablename__,
+              VideoScoreRun.__tablename__}
+    present = set(db.execute(text("SELECT name FROM sqlite_master "
+                                  "WHERE type='table'")).scalars())
+    assert tables <= present
+
+
 # ---------------- R12：WAL 三态（auto/true/false） ----------------
 
 def test_wal_tristate_resolution(monkeypatch):
@@ -121,3 +141,25 @@ def test_wal_journal_mode_active(db):
     """R12：auto 模式下本地盘 DB 实际处于 WAL（读不再被写提交阻塞）。"""
     mode = db.execute(text("PRAGMA journal_mode")).scalar()
     assert str(mode).lower() == "wal"
+
+
+
+def test_upgrade_existing_feedback_events_adds_request_id_before_backfill(tmp_path):
+    from app.db.migrations import ensure_s1_foundation
+    eng = create_engine(f"sqlite:///{tmp_path / 'prod6.db'}")
+    Base.metadata.create_all(eng)
+    with eng.begin() as connection:
+        # 已发布的 prod.6 表包含历史事件，尚无新幂等列。
+        connection.execute(text("DROP INDEX uq_feedback_event_request_id"))
+        connection.execute(text("ALTER TABLE feedback_event DROP COLUMN request_id"))
+        connection.execute(text("INSERT INTO feedback_event "
+            "(id,event_type,event_value,source,created_at) "
+            "VALUES (7,'pair','prefer','current','2026-10-12T00:00:00Z')"))
+    assert run_migrations(eng) == 2
+    ensure_s1_foundation(eng, base_path=tmp_path)
+    with eng.begin() as connection:
+        assert connection.execute(text("SELECT id,event_value,request_id FROM feedback_event")).all() == [(7, 'prefer', None)]
+        connection.execute(text("UPDATE feedback_event SET request_id='operation-7' WHERE id=7"))
+        indexes = {row[1] for row in connection.execute(text("PRAGMA index_list(feedback_event)"))}
+        assert 'uq_feedback_event_request_id' in indexes
+    assert run_migrations(eng) == 0

@@ -10,7 +10,7 @@ from app.db.models import Video
 def test_settings_defaults_and_roundtrip(client):
     body = client.get("/api/settings").json()["settings"]
     assert body["process_batch_size"] == 4
-    assert body["max_faces_per_person"] == 5  # R5：同一视频同一人最多 5 张
+    assert body["max_faces_per_person"] == 3  # R5：宁缺毋滥后同一视频同一人最多 3 张
 
     r = client.put("/api/settings", json={
         "process_batch_size": 2, "max_faces_per_person": 0})
@@ -32,6 +32,18 @@ def test_settings_validation(client):
         r = client.put("/api/settings", json=payload)
         assert r.status_code == 400, payload
         assert r.json()["code"] == "INVALID_SETTING"
+
+
+def test_prefer_isolated_training_pairs_setting(client):
+    body = client.get("/api/settings").json()["settings"]
+    assert body["prefer_isolated_training_pairs"] is True
+
+    r = client.put("/api/settings", json={"prefer_isolated_training_pairs": False})
+    assert r.status_code == 200
+    assert r.json()["settings"]["prefer_isolated_training_pairs"] is False
+
+    r = client.put("/api/settings", json={"prefer_isolated_training_pairs": "false"})
+    assert r.status_code == 400
 
 
 def _add_video(db, tmp_path, name, status="pending"):
@@ -94,20 +106,18 @@ def test_max_faces_per_person_effective_in_pipeline(client, db):
     assert pipeline.runtime_settings.get_value(db, "max_faces_per_person") == 3
 
 
-# ---------------- R6.3：自动训练阈值 + 自动扫描/处理设置 ----------------
+# ---------------- 自动扫描/处理与训练门禁 ----------------
 
 def test_settings_new_automation_keys(client, db):
     from app.services import runtime_settings
 
     body = client.get("/api/settings").json()["settings"]
-    assert body["auto_train_every"] == 30
     assert body["auto_scan_enabled"] is False
     assert body["auto_scan_time"] == "03:00"
     assert body["auto_process_enabled"] is False
     assert body["gender_selection"] == "female"
 
     r = client.put("/api/settings", json={
-        "auto_train_every": 10,
         "auto_scan_enabled": True,
         "auto_scan_time": "07:30",
         "auto_process_enabled": True,
@@ -115,19 +125,15 @@ def test_settings_new_automation_keys(client, db):
     })
     assert r.status_code == 200
     body = r.json()["settings"]
-    assert body["auto_train_every"] == 10
     assert body["auto_scan_enabled"] is True
     assert body["auto_scan_time"] == "07:30"
     assert body["auto_process_enabled"] is True
     assert body["gender_selection"] == "male"
-    # 运行时读取口径（faces._maybe_autotrain 的来源）
-    assert runtime_settings.get_value(db, "auto_train_every") == 10
 
     # 类型/校验：bool 键拒绝整数、int 键拒绝 bool、时刻必须 HH:mm
     for payload in (
         {"auto_scan_enabled": 1},
         {"auto_process_enabled": "yes"},
-        {"auto_train_every": True},
         {"auto_scan_time": "25:00"},
         {"auto_scan_time": "7:30"},
         {"auto_scan_time": "07:5"},
@@ -138,20 +144,51 @@ def test_settings_new_automation_keys(client, db):
         assert r.status_code == 400, payload
 
 
-def test_rebuild_faces_submits_batch_and_marks_pending(client, db, tmp_path):
+def test_rebuild_faces_submits_batch_and_marks_pending(client, db, tmp_path, monkeypatch):
     first_id = _add_video(db, tmp_path, "first.mp4", status="done")
     second_id = _add_video(db, tmp_path, "second.mp4", status="done")
     client.put("/api/settings", json={"process_batch_size": 1})
 
-    r = client.post("/api/process/rebuild-faces")
-    assert r.status_code == 202
-    body = r.json()
-    assert body["total_videos"] == 2
-    assert body["job"]["params"]["video_ids"] == [first_id]
-    assert body["job"]["params"]["rebuild"] is True
-    assert body["job"]["params"]["force_refresh"] is True
-    assert db.get(Video, first_id).status == "pending"
-    assert db.get(Video, second_id).status == "pending"
+    # 此测试验证入队状态，阻止真实 worker 抢先把视频改成 processing。
+    import threading
+    from app.services import jobs
+    release = threading.Event()
+    monkeypatch.setitem(jobs.HANDLERS, "process", lambda *_: release.wait(5))
+    try:
+        r = client.post("/api/process/rebuild-faces")
+        assert r.status_code == 202
+        body = r.json()
+        assert body["total_videos"] == 2
+        assert body["job"]["params"]["video_ids"] == [first_id]
+        assert body["job"]["params"]["rebuild"] is True
+        assert body["job"]["params"]["force_refresh"] is True
+        assert db.get(Video, first_id).status == "pending"
+        assert db.get(Video, second_id).status == "pending"
+    finally:
+        release.set()
+
+
+def test_rebuild_faces_skips_videos_with_feedback(client, db, tmp_path):
+    from app.db.models import FaceIdentity, UserRating
+
+    protected_id = _add_video(db, tmp_path, "protected.mp4", status="done")
+    rebuild_id = _add_video(db, tmp_path, "rebuild.mp4", status="done")
+    identity = FaceIdentity(video_id=protected_id, n_samples=1)
+    db.add(identity)
+    db.flush()
+    db.add(UserRating(identity_id=identity.id, rating_type="absolute",
+                      rating_value="8"))
+    db.commit()
+
+    response = client.post("/api/process/rebuild-faces")
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["total_videos"] == 1
+    assert body["protected_videos"] == 1
+    assert body["job"]["params"]["video_ids"] == [rebuild_id]
+    assert db.get(Video, protected_id).status == "done"
+    assert db.get(Video, rebuild_id).status == "pending"
 
 
 def test_rebuild_faces_rejects_active(client, db, tmp_path):
@@ -164,33 +201,25 @@ def test_rebuild_faces_rejects_active(client, db, tmp_path):
     assert r.json()["code"] == "JOB_RUNNING"
 
 
-def test_autotrain_uses_runtime_setting(client, db, monkeypatch):
-    """自动训练阈值经运行时设置生效：0 = 关闭。"""
-    from app.api.faces import _maybe_autotrain
-    from app.db.models import FaceIdentity, PairComparison, UserRating
-    from app.services import runtime_settings
+def test_feedback_does_not_autotrain(client, db):
+    """2.0 门禁：反馈只记录，训练必须由训练页显式提交。"""
+    from app.db.models import FaceIdentity
     from app.services.jobs import has_active_job
 
     vid = _add_video(db, pathlib.Path("."), "seed.mp4", status="done")
     ident = FaceIdentity(video_id=vid, n_samples=1)
     db.add(ident)
     db.commit()
-    # 造 20 条评分 + 10 条对比 = 30（恰为默认阈值 30 的整数倍）
-    for i in range(20):
-        db.add(UserRating(identity_id=ident.id, rating_type="score", rating_value=str(i % 10 + 1)))
-    for i in range(10):
-        db.add(PairComparison(winner_identity_id=ident.id, loser_identity_id=ident.id))
+    other = FaceIdentity(video_id=vid, n_samples=1)
+    db.add(other)
     db.commit()
 
-    runtime_settings.set_values(db, {"auto_train_every": 0})
-    _maybe_autotrain(db)
-    db.commit()
-    assert not has_active_job(db, "train")  # 0 = 关闭
+    assert client.post("/api/faces/pair/compare", json={
+        "winner_id": ident.id, "loser_id": other.id}).status_code == 200
+    assert client.post(f"/api/faces/{ident.id}/rating", json={
+        "type": "thumbs", "value": "up"}).status_code == 200
 
-    runtime_settings.set_values(db, {"auto_train_every": 15})  # 30 % 15 == 0 → 触发
-    _maybe_autotrain(db)
-    db.commit()
-    assert has_active_job(db, "train")
+    assert not has_active_job(db, "train")
 
 
 def test_automation_tick_daily_scan_and_process(client, db, tmp_path, monkeypatch):

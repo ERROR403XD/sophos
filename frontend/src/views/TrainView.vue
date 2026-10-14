@@ -1,20 +1,18 @@
 <template>
-  <div style="max-width:960px; margin:0 auto">
-    <el-card shadow="never" style="margin-bottom:16px">
-      <template #header>训练</template>
+  <div class="train-workspace">
+    <el-card class="training-panel" shadow="never" style="margin-bottom:16px">
+      <template #header><span class="card-heading"><AppIcon name="train" />训练控制</span></template>
       <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap">
         <el-button type="primary" :loading="training" @click="startTrain">
-          用我的评分与对比训练个性化打分器
+          <AppIcon name="play" />个性化训练
         </el-button>
         <el-tag v-if="status.active_version" type="success" effect="dark">
-          当前启用：{{ status.active_version }}
+          已启用：{{ status.active_version }}
         </el-tag>
-        <el-tag v-else type="info" effect="plain">未启用个性化模型（使用基础分）</el-tag>
+        <el-tag v-else type="info" effect="plain">使用基础分</el-tag>
+        <el-tag type="warning" effect="plain">训练/启用需人工确认</el-tag>
         <el-button v-if="status.active_version" size="small" :disabled="activating"
-                   @click="deactivate">停用（回退基础分）</el-button>
-      </div>
-      <div style="margin-top:10px; color:#909399; font-size:13px">
-        累计 ≥20 条评分/对比才可训练；每新增 30 条自动训练一次（需手动启用新版本）。
+                   @click="deactivate">停用</el-button>
       </div>
       <el-alert v-if="lastJob && lastJob.status === 'failed'" type="error" :closable="false"
                 style="margin-top:10px" :title="'上次训练失败：' + (lastJob.error || '').slice(0, 160)" />
@@ -31,10 +29,61 @@
       </div>
     </el-card>
 
+    <el-card shadow="never" style="margin-bottom:16px">
+      <template #header>
+        <div style="display:flex; justify-content:space-between; align-items:center">
+          <span class="card-heading"><AppIcon name="pair" />独立评估</span>
+          <div style="display:flex; gap:8px">
+            <el-select v-model="evaluationModelVersion" size="small" style="width:120px">
+              <el-option v-for="version in versions" :key="version.version"
+                         :value="version.version" :label="version.version" />
+            </el-select>
+            <el-button size="small" :loading="cachingFeatures" @click="startFeatureCache">
+              构建SCUT特征
+            </el-button>
+            <el-button size="small" :loading="evaluating" @click="createEvaluation">
+              生成评估
+            </el-button>
+          </div>
+        </div>
+      </template>
+      <el-empty v-if="!evaluationRuns.length" description="暂无评估"
+                :image-size="60" />
+      <div v-else class="mobile-scroll">
+        <el-table :data="evaluationRuns" size="small">
+          <el-table-column prop="id" label="Run" width="70" />
+          <el-table-column prop="model_version" label="模型" width="80" />
+          <el-table-column prop="pair_cutoff_id" label="Pair截止" width="90" />
+          <el-table-column prop="created_at" label="时间" width="170" />
+          <el-table-column label="E0 被评估514维" min-width="150">
+            <template #default="{ row }">{{ resultText(row, 'E0') }}</template>
+          </el-table-column>
+          <el-table-column label="E1 仅基础分" min-width="150">
+            <template #default="{ row }">{{ resultText(row, 'E1') }}</template>
+          </el-table-column>
+          <el-table-column label="E2–E4" min-width="150">
+            <template #default="{ row }">{{ blockedText(row) }}</template>
+          </el-table-column>
+          <el-table-column label="训练隔离" width="100">
+            <template #default="{ row }">{{ trainingPairsText(row) }}</template>
+          </el-table-column>
+          <el-table-column type="expand">
+            <template #default="{ row }">
+              <div class="evaluation-detail">
+                <div v-for="item in stratifiedCounts(row)" :key="item.name" class="stratum-row">
+                  <span>{{ item.name }}</span><span>{{ item.count }} 对</span>
+                </div>
+              </div>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+    </el-card>
+
     <el-card shadow="never">
       <template #header>
         <div style="display:flex; justify-content:space-between; align-items:center">
-          <span>模型版本</span>
+          <span class="card-heading"><AppIcon name="train" />模型版本</span>
           <div style="display:flex; gap:8px; align-items:center">
             <el-upload :show-file-list="false" :http-request="doImport" accept=".zip"
                        :disabled="importing">
@@ -44,10 +93,7 @@
           </div>
         </div>
       </template>
-      <div style="margin-bottom:8px; color:#909399; font-size:12px">
-        导出 = 下载该版本的偏好模型（几 KB）；导入后出现在版本列表中，需手动"启用"才生效。
-      </div>
-      <el-empty v-if="!versions.length" description="还没有训练过模型" :image-size="60" />
+      <el-empty v-if="!versions.length" description="暂无模型" :image-size="60" />
       <div v-else class="mobile-scroll">
         <el-table :data="versions" size="small">
           <el-table-column prop="version" label="版本" width="80" />
@@ -57,10 +103,21 @@
           <el-table-column prop="r2_train" label="R²(训练)" width="100" />
           <el-table-column prop="pair_acc" label="对比准确率" width="110" />
           <el-table-column prop="created_at" label="训练时间" width="170" />
+          <el-table-column label="激活评估" width="220">
+            <template #default="{ row }">
+              <el-select v-model="evaluationSelections[row.version]"
+                         size="small" clearable placeholder="选择评估 run"
+                         :disabled="row.active">
+                <el-option v-for="run in evaluationRuns.filter(item => item.model_version === row.version && canActivate(item))"
+                           :key="run.id"
+                           :value="run.id" :label="evaluationOption(run)" />
+              </el-select>
+            </template>
+          </el-table-column>
           <el-table-column label="操作" width="200">
             <template #default="{ row }">
               <el-button v-if="row.active" size="small" type="success" plain disabled>已启用</el-button>
-              <el-button v-else size="small" type="primary" :disabled="activating"
+              <el-button v-else size="small" type="primary" :disabled="activating || !evaluationSelections[row.version]"
                          @click="activate(row.version)">启用</el-button>
               <el-button size="small" @click="exportVersion(row.version)">导出</el-button>
             </template>
@@ -77,9 +134,16 @@ import { ElMessage } from 'element-plus'
 import { api, errText } from '../api'
 
 const status = ref({ active_version: null, last_job: null })
+const lastJob = computed(() => status.value.last_job)
 const versions = ref([])
+const evaluationRuns = ref([])
+const evaluationSelections = ref({})
+const evaluationModelVersion = ref('')
 const training = ref(false)
 const importing = ref(false)
+const evaluating = ref(false)
+const cachingFeatures = ref(false)
+const featureJob = ref(null)
 // R14：启用/停用为 interactive 池后台任务——点击后立即得到响应，进度在此展示
 const activating = ref(false)
 const activateProgress = ref({ done: 0, total: 0, detail: '' })
@@ -93,9 +157,99 @@ async function load() {
   try {
     status.value = (await api.get('/train/status')).data
     versions.value = (await api.get('/train/versions')).data.versions
+    evaluationRuns.value = (await api.get('/preference-evaluations/runs')).data.items
+    evaluationModelVersion.value = versions.value[0]?.version || ''
   } catch (e) {
     ElMessage.error(errText(e))
   }
+}
+
+async function createEvaluation() {
+  if (!evaluationModelVersion.value) {
+    ElMessage.warning('没有可评估的模型版本')
+    return
+  }
+  evaluating.value = true
+  try {
+    const r = await api.post('/preference-evaluations/runs', {
+      model_version: evaluationModelVersion.value,
+    })
+    evaluationRuns.value = [r.data, ...evaluationRuns.value]
+    ElMessage.success(`独立评估 #${r.data.id} 已生成`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    evaluating.value = false
+  }
+}
+
+async function startFeatureCache() {
+  cachingFeatures.value = true
+  try {
+    const r = await api.post('/preference-evaluations/feature-caches')
+    if (!r.data.job) {
+      ElMessage.success('SCUT 特征缓存已就绪')
+      return
+    }
+    featureJob.value = r.data.job
+    ElMessage.success(`SCUT 特征任务 #${r.data.job.id} 已提交`)
+    for (let i = 0; i < 600; i++) {
+      await new Promise(resolve => setTimeout(resolve, 1000))
+      const job = (await api.get(`/jobs/${r.data.job.id}`)).data
+      featureJob.value = job
+      if (job.status === 'done') {
+        ElMessage.success('SCUT 特征缓存完成，E3/E4 可评估')
+        break
+      }
+      if (job.status === 'failed') {
+        ElMessage.error((job.error || '').slice(0, 180))
+        break
+      }
+    }
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    cachingFeatures.value = false
+  }
+}
+
+function resultText(run, experiment) {
+  const row = run.results.find(item => item.experiment === experiment)
+  if (!row) return '—'
+  if (row.status !== 'ready') return row.detail?.reason || '暂无有效样本'
+  return `${row.correct_count}/${row.pair_count} · ${(row.accuracy * 100).toFixed(1)}%` +
+    `（95% CI ${(row.ci_low * 100).toFixed(1)}–${(row.ci_high * 100).toFixed(1)}%）`
+}
+
+function blockedText(run) {
+  const blocked = run.results.filter(item => ['E2', 'E3', 'E4'].includes(item.experiment) && item.status === 'blocked')
+  return blocked.length ? blocked.map(item => `${item.experiment}: ${item.detail?.reason || '未就绪'}`).join('；') : '已就绪'
+}
+
+function trainingPairsText(run) {
+  const item = run.results.find(row => row.experiment === 'E2')
+  return item?.detail?.training_pairs ?? '—'
+}
+
+function canActivate(run) {
+  const e0 = run.results.find(item => item.experiment === 'E0')
+  return run.status === 'ready' && run.evaluation_version === 'preference-eval-v2' &&
+    run.manifest?.isolation?.verified === true && e0?.status === 'ready' &&
+    e0.pair_count > 0 && Number.isFinite(e0.accuracy)
+}
+
+function evaluationOption(run) {
+  const e0 = run.results.find(item => item.experiment === 'E0')
+  const accuracy = e0?.status === 'ready' && e0.pair_count
+    ? ` · E0 ${(e0.accuracy * 100).toFixed(1)}%` : ''
+  return `#${run.id} ${run.model_version}${accuracy}`
+}
+
+function stratifiedCounts(run) {
+  const counts = run.manifest?.stratified_pair_counts || {}
+  return Object.entries(counts)
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
 }
 
 // 页面刷新后恢复进行中的启用/停用任务
@@ -175,8 +329,15 @@ async function startTrain() {
 // 全库个性化分应用与聚合重算的进度在上方横幅展示。
 async function activate(version) {
   if (activating.value) return
+  const evaluationRunId = evaluationSelections.value[version]
+  const selectedRun = evaluationRuns.value.find(run =>
+    run.id === evaluationRunId && run.model_version === version && canActivate(run))
+  if (!selectedRun) {
+    ElMessage.warning('请先生成并选择该版本的独立评估 run')
+    return
+  }
   try {
-    const r = await api.post(`/train/activate/${version}`)
+    const r = await api.post(`/train/activate/${version}`, { evaluation_run_id: evaluationRunId })
     ElMessage.success('启用任务已提交，正在应用个性化分…')
     watchActivateJob(r.data.job.id)
   } catch (e) {
@@ -233,3 +394,8 @@ onMounted(async () => {
 })
 onUnmounted(stopWatchActivate)
 </script>
+
+<style scoped>
+.evaluation-detail { max-width: 480px; display: flex; flex-direction: column; gap: 4px; }
+.stratum-row { display: flex; justify-content: space-between; gap: 16px; color: #606266; font-size: 13px; }
+</style>

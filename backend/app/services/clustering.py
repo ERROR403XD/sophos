@@ -24,8 +24,35 @@ def cosine_matrix(embs: np.ndarray) -> np.ndarray:
     return np.clip(sim, 0.0, 1.0)
 
 
+def _split_cooccurring(group: list[int], sample_timestamps,
+                       tolerance: float) -> list[list[int]]:
+    if sample_timestamps is None or len(group) <= 1:
+        return [group]
+    parent = {index: index for index in group}
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for position, index in enumerate(group):
+        for other in group[position + 1:]:
+            if abs(float(sample_timestamps[index] - sample_timestamps[other])) > tolerance:
+                continue
+            left, right = find(index), find(other)
+            if left != right:
+                parent[left] = right
+    components: dict[int, list[int]] = {}
+    for index in group:
+        components.setdefault(find(index), []).append(index)
+    return [sorted(component) for component in components.values()]
+
+
 def cluster_embeddings(embs: np.ndarray, threshold: float = 0.68,
-                       iterations: int = 5, seed: int = 42) -> list[list[int]]:
+                       iterations: int = 5, seed: int = 42,
+                       sample_timestamps=None,
+                       cooccur_tolerance: float = 0.5) -> list[list[int]]:
     """返回分组列表（每组为 embs 的行下标）；单样本自成一组。"""
     n = len(embs)
     if n == 0:
@@ -35,6 +62,11 @@ def cluster_embeddings(embs: np.ndarray, threshold: float = 0.68,
         return [labels]
     sim = cosine_matrix(np.asarray(embs, dtype=np.float32))
     neighbors = [np.where(sim[i] >= threshold)[0].tolist() for i in range(n)]
+    if sample_timestamps is not None:
+        for i in range(n):
+            neighbors[i] = [j for j in neighbors[i] if i == j or not _cooccurs(
+                np.asarray([sample_timestamps[i]]),
+                np.asarray([sample_timestamps[j]]), cooccur_tolerance)]
     rng = random.Random(seed)
     for _ in range(iterations):
         order = list(range(n))
@@ -56,7 +88,8 @@ def cluster_embeddings(embs: np.ndarray, threshold: float = 0.68,
     groups: dict[int, list[int]] = {}
     for i, lb in enumerate(labels):
         groups.setdefault(lb, []).append(i)
-    return [sorted(g) for g in groups.values()]
+    return [part for g in groups.values()
+            for part in _split_cooccurring(g, sample_timestamps, cooccur_tolerance)]
 
 
 def _cooccurs(ts_a: np.ndarray, ts_b: np.ndarray, tolerance: float) -> bool:

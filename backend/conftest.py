@@ -22,7 +22,7 @@ def _test_settings(tmp_path):
     settings.db_path = tmp_path / "data" / "test.db"
     settings.work_dirs = ""
     # 模型用真实目录（未下载时相关测试自行 skip）；数据目录保持 tmp 隔离
-    settings.models_dir = Path(__file__).resolve().parent.parent / "data" / "models"
+    settings.models_dir = settings.final_models_dir()
     # Windows 下让 pytest 路径与中文/非 ASCII 兼容
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     init_engine(settings)
@@ -43,3 +43,8 @@ def client(_test_settings):
 
     with TestClient(app) as c:  # lifespan：init_engine + reset_stale + seed + worker
         yield c
+
+
+@pytest.fixture()
+def anyio_backend():
+    return "asyncio"

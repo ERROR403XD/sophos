@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db.models import FaceIdentity, FaceScore, PairComparison, UserRating, Video
 from app.db.session import get_db
+from app.services import feedback_events
 from app.services import streamer
 from app.services.pairs import pick_pair
 
@@ -17,12 +18,13 @@ router = APIRouter(prefix="/faces", tags=["faces"])
 
 
 def _latest_ratings(db: Session, identity_ids: list[int]) -> dict[int, str]:
-    """每个 identity 最新一条评分（任意 type），无则缺失。"""
+    """每个 identity 最新数值分；thumbs 不再覆盖该展示字段。"""
     if not identity_ids:
         return {}
     rows = db.execute(
         select(UserRating.identity_id, UserRating.rating_value)
         .where(UserRating.identity_id.in_(identity_ids))
+        .where(UserRating.rating_type == "score")
         .order_by(UserRating.id.desc())
     ).all()
     latest: dict[int, str] = {}
@@ -134,16 +136,23 @@ def list_faces(page: int = 1, page_size: int = 50, video_id: int | None = None,
 
 
 @router.get("/pair")
-def get_pair(strategy: str = "diverse", db: Session = Depends(get_db)) -> dict:
+def get_pair(strategy: str | None = None, db: Session = Depends(get_db)) -> dict:
     """抽一对面容供两两对比（ADR-013；R4 默认 diverse，ADR-019）。
 
     - diverse：人物优先（明显不同人物 > 不同视频 > 分差小 > 随机）；
-    - similar：分差接近优先；random：随机。无可比对时 404 NO_PAIR。
+    - similar：分差接近优先；random：随机；
+    - isolated_training：优先未进入盲标注的隔离训练身份。无可比对时 404 NO_PAIR。
     """
-    if strategy not in ("diverse", "similar", "random"):
+    if strategy is None:
+        from app.services import runtime_settings
+        strategy = ("isolated_training"
+                    if runtime_settings.get_value(db, "prefer_isolated_training_pairs")
+                    else "diverse")
+    if strategy not in ("diverse", "similar", "random", "isolated_training"):
         raise HTTPException(status_code=400, detail={
             "code": "INVALID_STRATEGY",
-            "message": f"strategy must be diverse|similar|random: {strategy}"})
+            "message": "strategy must be diverse|similar|random|isolated_training: "
+                       f"{strategy}"})
     picked = pick_pair(db, strategy=strategy)
     if picked is None:
         raise HTTPException(status_code=404, detail={
@@ -161,26 +170,6 @@ def get_pair(strategy: str = "diverse", db: Session = Depends(get_db)) -> dict:
             "b": _item(*by_id[b], timestamp_sec=stamps.get(by_id[b][0].rep_face_id))}
 
 
-def _maybe_autotrain(db: Session) -> None:
-    """ADR-008 自动触发：累计评分+对比数达到门槛且恰为 auto_train_every 整数倍时，
-    自动提交训练任务（不自动启用版本）。R6.3：阈值改为运行时设置（WebUI 可调，0=关闭）。"""
-    from sqlalchemy import func
-
-    from app.db.models import PairComparison
-    from app.services import runtime_settings
-    from app.services.jobs import has_active_job, submit_job
-    from app.services.personalizer import MIN_TOTAL_SAMPLES
-
-    n_rating = db.execute(select(func.count()).select_from(UserRating)).scalar_one()
-    n_pair = db.execute(select(func.count()).select_from(PairComparison)).scalar_one()
-    total = n_rating + n_pair
-    every = runtime_settings.get_value(db, "auto_train_every")
-    if (total >= MIN_TOTAL_SAMPLES and every > 0
-            and total % every == 0
-            and not has_active_job(db, "train")):
-        submit_job(db, "train")
-
-
 @router.post("/pair/compare", status_code=200)
 def compare_pair(body: dict, db: Session = Depends(get_db)) -> dict:
     """记录对比结果 {winner_id, loser_id}。"""
@@ -194,9 +183,30 @@ def compare_pair(body: dict, db: Session = Depends(get_db)) -> dict:
     if db.get(FaceIdentity, winner_id) is None or db.get(FaceIdentity, loser_id) is None:
         raise HTTPException(status_code=404, detail={
             "code": "NOT_FOUND", "message": "face identity not found"})
-    db.add(PairComparison(winner_identity_id=winner_id, loser_identity_id=loser_id))
+    request_id = body.get("request_id")
+    if request_id is not None:
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+            raise HTTPException(status_code=400, detail="invalid request_id")
+        from sqlalchemy import update
+        from app.db.models import FeedbackEvent, FeedbackSubject
+        # 先获得写锁；事件保留幂等键，撤销后重试也不会复活旧对比。
+        db.execute(update(FeedbackEvent).where(FeedbackEvent.request_id == request_id)
+                   .values(request_id=FeedbackEvent.request_id))
+        event = db.execute(select(FeedbackEvent).where(
+            FeedbackEvent.request_id == request_id)).scalar_one_or_none()
+        if event is not None:
+            winner = db.get(FeedbackSubject, event.subject_id)
+            loser = db.get(FeedbackSubject, event.other_subject_id)
+            if (winner.legacy_identity_id, loser.legacy_identity_id) != (winner_id, loser_id):
+                raise HTTPException(status_code=409, detail="request_id already used for another comparison")
+            db.commit()
+            return {"ok": True}
+    pair = PairComparison(winner_identity_id=winner_id, loser_identity_id=loser_id)
+    db.add(pair)
+    db.flush()
+    event = feedback_events.record_pair(db, pair)
+    event.request_id = request_id
     db.commit()
-    _maybe_autotrain(db)
     return {"ok": True}
 
 
@@ -220,9 +230,12 @@ def rate_both(body: dict, db: Session = Depends(get_db)) -> dict:
             raise HTTPException(status_code=404, detail={
                 "code": "NOT_FOUND", "message": f"face identity {iid} not found"})
     for iid in ids:
-        db.add(UserRating(identity_id=iid, rating_type="thumbs", rating_value=verdict))
+        rating = UserRating(
+            identity_id=iid, rating_type="thumbs", rating_value=verdict)
+        db.add(rating)
+        db.flush()
+        feedback_events.record_rating(db, rating)
     db.commit()
-    _maybe_autotrain(db)
     return {"ok": True, "rated": list(ids)}
 
 
@@ -235,26 +248,33 @@ def undo_last_action(db: Session = Depends(get_db)) -> dict:
     - kind=pair   → {winner_id, loser_id}（对比页重新摆出这一对）。
     注意：评分/对比只影响个性化训练集（训练时读取），撤销不需要重算任何分数。
     """
-    rating = db.execute(
-        select(UserRating).order_by(UserRating.created_at.desc(), UserRating.id.desc())
-        .limit(1)).scalar_one_or_none()
-    pair = db.execute(
-        select(PairComparison)
-        .order_by(PairComparison.created_at.desc(), PairComparison.id.desc())
-        .limit(1)).scalar_one_or_none()
-    if rating is None and pair is None:
+    event = feedback_events.latest_undoable_event(db)
+    if event is None:
         raise HTTPException(status_code=404, detail={
             "code": "NOTHING_TO_UNDO", "message": "no rating or comparison to undo"})
-    # created_at 为 ISO 文本（微秒精度，字典序=时间序）；同刻极端并列时评分优先
-    if pair is None or (rating is not None and rating.created_at >= pair.created_at):
-        db.delete(rating)
+    if event.event_type == "pair":
+        pair = db.execute(select(PairComparison).where(
+            PairComparison.id == event.legacy_pair_id)).scalar_one_or_none()
+        if pair is None:
+            raise HTTPException(status_code=409, detail={
+                "code": "EVENT_STATE", "message": "undo event has no legacy pair"})
+        feedback_events.record_undo(db, event)
+        response = {"kind": "pair", "winner_id": pair.winner_identity_id,
+                    "loser_id": pair.loser_identity_id}
+        db.delete(pair)
         db.commit()
-        return {"kind": "rating", "identity_id": rating.identity_id,
+        return response
+    rating = db.execute(select(UserRating).where(
+        UserRating.id == event.legacy_rating_id)).scalar_one_or_none()
+    if rating is None:
+        raise HTTPException(status_code=409, detail={
+            "code": "EVENT_STATE", "message": "undo event has no legacy rating"})
+    feedback_events.record_undo(db, event)
+    response = {"kind": "rating", "identity_id": rating.identity_id,
                 "type": rating.rating_type, "value": rating.rating_value}
-    db.delete(pair)
+    db.delete(rating)
     db.commit()
-    return {"kind": "pair", "winner_id": pair.winner_identity_id,
-            "loser_id": pair.loser_identity_id}
+    return response
 
 
 class RatingIn(BaseModel):
@@ -296,10 +316,12 @@ def rate_video_faces(body: VideoRatingIn, db: Session = Depends(get_db)) -> dict
         raise HTTPException(status_code=409, detail={
             "code": "NO_FACES", "message": "this video has no extracted faces"})
     for identity_id in identity_ids:
-        db.add(UserRating(identity_id=identity_id,
-                          rating_type="thumbs", rating_value=body.verdict))
+        rating = UserRating(identity_id=identity_id, rating_type="thumbs",
+                            rating_value=body.verdict)
+        db.add(rating)
+        db.flush()
+        feedback_events.record_rating(db, rating)
     db.commit()
-    _maybe_autotrain(db)
     return {"ok": True, "video_id": body.video_id,
             "rated": identity_ids}
 
@@ -346,9 +368,12 @@ def rate_face(identity_id: int, body: RatingIn, db: Session = Depends(get_db)) -
             raise HTTPException(status_code=400, detail={
                 "code": "INVALID_RATING", "message": "thumbs value must be up|down"})
         value = str(body.value)
-    db.add(UserRating(identity_id=identity_id, rating_type=body.type, rating_value=value))
+    rating = UserRating(identity_id=identity_id, rating_type=body.type,
+                        rating_value=value)
+    db.add(rating)
+    db.flush()
+    feedback_events.record_rating(db, rating)
     db.commit()
-    _maybe_autotrain(db)
     return {"ok": True}
 
 

@@ -25,8 +25,8 @@
   （n_abs/n_pair/mae/pair_acc/created_at）。
 - 发布门槛：总样本（绝对+对比）≥ MIN_TOTAL_SAMPLES(20) 才允许训练；
   指标仅供人工判断，启用（activate）是显式动作。
-- 启用：kv.active_pers_model = version；apply 批量写 face_score.personalized_score
-  并触发 aggregator.recompute_all（滚动更新）。deactivate 回退基础分。
+- 启用：构建固定模型与输入快照，发布事务同时更新模型、分数与 score run 指针；
+  任务入口要求同哈希且可验证训练隔离的有效 E0 评估。deactivate 回退基础分。
 - 导入/导出（R11）：单个版本导出为一个 zip（{version}.npz + meta.json，几 KB，
   只含用户偏好本体，不含评分记录/面容库/DB）；导入校验后落盘为新版本，
   启用仍是显式动作（与训练后语义一致）。
@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import math
 import re
@@ -45,8 +46,18 @@ import numpy as np
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.db.models import Face, FaceIdentity, FaceScore, KVSetting, PairComparison, UserRating
+from app.db.models import (
+    AnalysisFace,
+    Face,
+    FaceIdentity,
+    FaceScore,
+    KVSetting,
+    PairComparison,
+    BlindAnnotationPair,
+    UserRating,
+)
 from app.services import aggregator
+from app.services import score_runs
 
 ACTIVE_KEY = "active_pers_model"
 MIN_TOTAL_SAMPLES = 20
@@ -62,6 +73,8 @@ GRAD_CLIP_NORM = 2.0
 # 维度不符 = 导出方与本实例的特征定义不同（跨大版本），启用必然写坏分，
 # 必须在导入时就拒绝（训练特征布局变更时须同步改这里并考虑旧包兼容）。
 FEATURE_DIM = 514
+FEATURE_SCHEMA_ID = "embedding512-base100-quality-v1"
+EXPECTED_LABEL_SCHEMA = "score-only-v2"
 
 # 版本号口径：v{正整数}。所有以 version 拼接文件名的入口都先过此校验（防穿越），
 # _load 在 activate 链路上，export/import 独立校验。
@@ -73,24 +86,52 @@ class NotEnoughSamples(RuntimeError):
     pass
 
 
+def dataset_id(session: Session) -> str:
+    """稳定数据集标识，导入其他库的模型不得仅按数字 ID 证明隔离。"""
+    import uuid
+    from sqlalchemy.dialects.sqlite import insert
+    key = "training_dataset_id"
+    row = session.get(KVSetting, key)
+    if row is None:
+        session.execute(insert(KVSetting).values(key=key, value=json.dumps(str(uuid.uuid4())))
+                        .on_conflict_do_nothing(index_elements=[KVSetting.key]))
+        session.commit()
+        row = session.get(KVSetting, key)
+    return json.loads(row.value)
+
+
 # ---------------- 训练数据构建 ----------------
 
-def _rating_to_label(rating_type: str, value: str) -> float:
+def _rating_to_label(rating_type: str, value: str) -> float | None:
     if rating_type == "score":
         return (int(value) - 1) / 9.0 * 100.0
-    return 100.0 if value == "up" else 10.0  # ADR-008 定稿
+    # H03 过渡策略：thumbs 是喜欢/不喜欢门槛信号，不再是绝对 1-10 分。
+    # 独立 thumbs 目标与多任务头在 H03 后续批次实现；本函数不得伪造绝对分。
+    return None
 
 
-def latest_rating_map(session: Session) -> dict[int, tuple[str, str]]:
-    """identity -> 最新一条评分（跨 type，按 id 最大）。"""
+def latest_rating_map(
+        session: Session) -> dict[int, dict[str, tuple[int, int, str, str]]]:
+    """identity -> 每个 rating_type 的最新事件（按 id 稳定选择）。"""
     rows = session.execute(
-        select(UserRating.identity_id, UserRating.rating_type, UserRating.rating_value)
+        select(UserRating.id, UserRating.identity_id, UserRating.rating_type,
+               UserRating.rating_value)
         .order_by(UserRating.id.asc())
     ).all()
-    latest: dict[int, tuple[str, str]] = {}
-    for iid, t, v in rows:
-        latest[iid] = (t, v)  # 升序遍历，后面的覆盖前面的
+    latest: dict[int, dict[str, tuple[int, int, str, str]]] = {}
+    for rating_id, iid, rating_type, value in rows:
+        latest.setdefault(iid, {})[rating_type] = (
+            rating_id, iid, rating_type, value)
     return latest
+
+
+def _recency_weights(record_ids: list[int]) -> np.ndarray:
+    """按记录写入顺序线性加权，最新记录权重为最早记录的两倍。"""
+    count = len(record_ids)
+    if count <= 1:
+        return np.ones(count, dtype=np.float32)
+    return (1.0 + np.arange(count, dtype=np.float32) / (count - 1)).astype(
+        np.float32)
 
 
 def identity_features(session: Session, identity_ids: list[int] | None = None
@@ -124,34 +165,81 @@ def identity_features(session: Session, identity_ids: list[int] | None = None
     return feats
 
 
+def _analysis_features(session: Session) -> dict[int, np.ndarray]:
+    rows = session.execute(
+        select(AnalysisFace.id, AnalysisFace.embedding, AnalysisFace.base_score,
+               AnalysisFace.rep_quality)
+    ).all()
+    feats: dict[int, np.ndarray] = {}
+    for face_id, emb, base_score, quality in rows:
+        if emb is None:
+            continue
+        base = (base_score if base_score is not None else 50.0) / 100.0
+        q = quality if quality is not None else 0.0
+        feats[-face_id] = np.concatenate(
+            [np.frombuffer(emb, dtype=np.float32),
+             np.array([base, q], dtype=np.float32)])
+    return feats
+
+
 def _training_identity_ids(session: Session) -> list[int]:
     """参与训练的 identity 集 = 有评分的 ∪ 出现在对比中的（R5 大规模口径）。"""
+    evaluation_ids = set(session.execute(
+        select(BlindAnnotationPair.left_identity_id)
+    ).scalars())
+    evaluation_ids.update(session.execute(
+        select(BlindAnnotationPair.right_identity_id)
+    ).scalars())
     rated = set(session.execute(select(UserRating.identity_id)).scalars())
     pairs = session.execute(
         select(PairComparison.winner_identity_id, PairComparison.loser_identity_id)).all()
     for w, l in pairs:
         rated.add(w)
         rated.add(l)
-    return list(rated)
+    return sorted(rated - evaluation_ids)
 
 
 def build_training_set(session: Session) -> dict:
-    """返回 {"abs": [(x, y)], "pairs": [(x_i, x_j, y±1)]}（特征已就绪）。"""
+    """返回训练样本及按记录时间递增的权重（评分取最新一条）。"""
     feats = identity_features(session, _training_identity_ids(session))
+    feats.update(_analysis_features(session))
     ratings = latest_rating_map(session)
 
+    used_identity_ids = set()
     abs_samples = []
-    for iid, (t, v) in ratings.items():
-        if iid in feats:
-            abs_samples.append((feats[iid], _rating_to_label(t, v)))
+    rating_ids = []
+    rated_events = sorted(
+        (event for events in ratings.values() for event in events.values()),
+        key=lambda event: event[0])
+    for rating_id, iid, rating_type, value in rated_events:
+        label = _rating_to_label(rating_type, value)
+        if iid in feats and label is not None:
+            used_identity_ids.add(iid)
+            rating_ids.append(rating_id)
+            abs_samples.append((feats[iid], label))
 
     pair_samples = []
-    for w, l in session.execute(
-            select(PairComparison.winner_identity_id, PairComparison.loser_identity_id)).all():
+    comparison_ids = []
+    for comparison_id, w, l in session.execute(
+            select(PairComparison.id, PairComparison.winner_identity_id,
+                   PairComparison.loser_identity_id)
+            .order_by(PairComparison.id.asc())).all():
         if w in feats and l in feats:
+            used_identity_ids.update((w, l))
+            comparison_ids.append(comparison_id)
             pair_samples.append((feats[w], feats[l], 1.0))
 
-    return {"abs": abs_samples, "pairs": pair_samples}
+    return {
+        "training_manifest": {
+            "schema": "training-objects-v1", "dataset_id": dataset_id(session),
+            "identity_ids": sorted(used_identity_ids),
+            "rating_ids": rating_ids, "pair_ids": comparison_ids,
+        },
+        "abs": abs_samples,
+        "pairs": pair_samples,
+        "abs_weights": _recency_weights(rating_ids),
+        "pair_weights": _recency_weights(comparison_ids),
+    }
 
 
 # ---------------- 训练 ----------------
@@ -169,6 +257,27 @@ def _pair_acc(w, b, pairs):
     for xi, xj, y in pairs:
         correct += 1 if ((w @ xi + b) - (w @ xj + b)) * y > 0 else 0
     return round(correct / len(pairs), 4)
+
+
+def percentile_scores(raws: list[float] | np.ndarray) -> np.ndarray:
+    """Map raw utilities to fixed-snapshot percentile display scores.
+
+    Ties share the average rank; the single-object and all-tied cases are the
+    median 50 rather than artificial 0/100 extremes.
+    """
+    raw = np.asarray(raws, dtype=np.float64)
+    if raw.size == 0:
+        return np.empty(0, dtype=np.float64)
+    if raw.size == 1 or np.all(raw == raw[0]):
+        return np.full(raw.size, 50.0, dtype=np.float64)
+    order = np.argsort(raw, kind="stable")
+    sorted_raw = raw[order]
+    _, starts = np.unique(sorted_raw, return_index=True)
+    ends = np.append(starts[1:], raw.size)
+    sorted_ranks = np.repeat((starts + ends - 1) / 2.0, ends - starts)
+    result = np.empty(raw.size, dtype=np.float64)
+    result[order] = sorted_ranks
+    return np.round(0.01 + (result / (raw.size - 1)) * 99.98, 4)
 
 
 def train(session: Session, models_dir: Path) -> dict:
@@ -200,8 +309,13 @@ def train(session: Session, models_dir: Path) -> dict:
 
     abs_X = np.stack([norm(x) for x, _ in data["abs"]]) if n_abs else None
     abs_y = np.array([y for _, y in data["abs"]], dtype=np.float32) if n_abs else None
-    w_abs = n_abs / total if n_abs else 0.0
-    w_pair = n_pair / total if n_pair else 0.0
+    abs_sw = np.asarray(data.get("abs_weights", np.ones(n_abs)), dtype=np.float32)
+    pair_sw = np.asarray(data.get("pair_weights", np.ones(n_pair)), dtype=np.float32)
+    abs_sum = float(abs_sw.sum()) if n_abs else 0.0
+    pair_sum = float(pair_sw.sum()) if n_pair else 0.0
+    weight_total = abs_sum + pair_sum
+    w_abs = abs_sum / weight_total if abs_sum else 0.0
+    w_pair = pair_sum / weight_total if pair_sum else 0.0
 
     # R5 大规模（ADR-024）：pair 梯度向量化——原逐对 Python 循环每轮重算
     # 归一化，千级 pair × 1500 轮是分钟级热点；预归一化 + 矩阵化后秒级。
@@ -216,16 +330,12 @@ def train(session: Session, models_dir: Path) -> dict:
         grad_b = 0.0
         if n_abs:
             resid = abs_X @ w + b - abs_y
-            grad_w += w_abs * (2.0 / n_abs) * (abs_X.T @ resid)
-            grad_b += w_abs * (2.0 / n_abs) * float(resid.sum())
+            weighted_resid = abs_sw * resid
+            grad_w += w_abs * (2.0 / abs_sum) * (abs_X.T @ weighted_resid)
+            grad_b += w_abs * (2.0 / abs_sum) * float(weighted_resid.sum())
         if n_pair:
-            # softplus(-y·(s_i-s_j)) 的梯度（矩阵化，等价于原逐对形式）；
-            # d 裁剪到 ±30：softplus 梯度在 |d|>30 已饱和为 0，防 exp 溢出
-            d = np.clip(pair_Y * (pair_D @ w), -30.0, 30.0)
-            coef = w_pair / (n_pair * (1.0 + np.exp(d)))  # d/ds softplus(-d)
-            cw = (coef * pair_Y).astype(np.float32)
-            grad_w += cw @ pair_D
-            grad_b += float(cw.sum())
+            grad_w += _pair_gradient(w, pair_D, pair_Y, pair_sw,
+                                     weight=w_pair, total_weight=pair_sum)
         # R14：梯度范数裁剪（w/b 联合）——病态数据（小库/近常数维）下
         # MSE 梯度爆发会振荡发散，裁剪后步长恒有界，收敛性数据无关。
         gnorm = float(np.sqrt(np.float64(grad_w @ grad_w) + grad_b * grad_b))
@@ -252,16 +362,36 @@ def train(session: Session, models_dir: Path) -> dict:
                 if p.stem[1:].isdigit()]
     version = f"v{max(existing) + 1 if existing else 1}"
 
-    np.savez(out_dir / f"{version}.npz", w=w, b=np.float32(b), x_mean=x_mean, x_std=x_std)
+    np.savez(out_dir / f"{version}.npz", w=w, b=np.float32(b), x_mean=x_mean, x_std=x_std,
+             training_manifest=json.dumps(data.get("training_manifest")))
     meta = {
         "version": version, "n_abs": n_abs, "n_pair": n_pair,
         "mae_train": mae, "r2_train": r2, "pair_acc": pair_acc,
         "feature_dim": int(dim), "output": "linear",
+        "feature_schema": FEATURE_SCHEMA_ID,
+        "label_schema": EXPECTED_LABEL_SCHEMA,
+        "training_cutoff_id": max(
+            [row.id for row in session.query(UserRating)] +
+            [row.id for row in session.query(PairComparison)], default=0),
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     (out_dir / f"{version}.meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     return meta
+
+
+def _pair_gradient(w: np.ndarray, pair_D: np.ndarray, pair_Y: np.ndarray,
+                   sample_weights: np.ndarray, *, weight: float,
+                   total_weight: float) -> np.ndarray:
+    """Return the pair-only gradient of weighted mean softplus loss.
+
+    For loss=softplus(-y*w·D), dL/dw=-sigmoid(-y*w·D)*y*D. The common bias
+    cancels in s_i-s_j and therefore is deliberately not represented here.
+    """
+    margin = np.clip(pair_Y * (pair_D @ w), -30.0, 30.0)
+    coef = -(weight * sample_weights) / (
+        total_weight * (1.0 + np.exp(margin)))
+    return ((coef * pair_Y).astype(np.float32) @ pair_D).astype(np.float32)
 
 
 # ---------------- 应用与启用 ----------------
@@ -275,19 +405,40 @@ def _load(models_dir: Path, version: str) -> dict:
     p = Path(models_dir) / "personalizer" / f"{version}.npz"
     if not p.is_file():
         raise FileNotFoundError(f"personalizer version not found: {version}")
-    z = np.load(p)
-    # 输出头类型（R14/ADR-035）：tanh50 = 有界头（z 即 tanh 自变量）；
-    # 缺省 linear = 旧线性头（raw 即 0-100 分数，apply 时软饱和去重）。
-    output = "linear"
+    model_bytes = p.read_bytes()
+    z = np.load(io.BytesIO(model_bytes), allow_pickle=False)
+    # 输出头类型（R14/ADR-035）：linear 是当前唯一可安全应用的头。
+    meta: dict = {}
     meta_p = Path(models_dir) / "personalizer" / f"{version}.meta.json"
     if meta_p.is_file():
         try:
-            output = str(json.loads(meta_p.read_text(encoding="utf-8"))
-                         .get("output", "linear"))
+            loaded = json.loads(meta_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
         except (ValueError, OSError):
             pass
+    dim = int(z["w"].shape[0]) if z["w"].ndim == 1 else 0
+    if dim != FEATURE_DIM:
+        raise ValueError(
+            f"feature dimension mismatch: model has {dim}, expected {FEATURE_DIM}")
+    feature_schema = meta.get("feature_schema")
+    label_schema = meta.get("label_schema")
+    output = meta.get("output")
+    if feature_schema != FEATURE_SCHEMA_ID:
+        raise ValueError(
+            "feature schema mismatch: model has "
+            f"{feature_schema!r}, expected {FEATURE_SCHEMA_ID!r}")
+    if label_schema != EXPECTED_LABEL_SCHEMA:
+        raise ValueError(
+            f"label schema mismatch: model has {label_schema!r}, expected "
+            f"{EXPECTED_LABEL_SCHEMA!r}")
+    if output != "linear":
+        raise ValueError(f"unsupported model output contract: {output!r}")
     return {"w": z["w"], "b": float(z["b"]), "x_mean": z["x_mean"], "x_std": z["x_std"],
-            "output": output}
+            "output": output, "meta": meta,
+            "model_hash": hashlib.sha256(model_bytes).hexdigest(),
+            "training_manifest": (json.loads(str(z["training_manifest"].item()))
+                                  if "training_manifest" in z else None)}
 
 
 def apply_version(session: Session, models_dir: Path, version: str,
@@ -319,6 +470,9 @@ def apply_version(session: Session, models_dir: Path, version: str,
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
     m = _load(models_dir, version)
+    session.execute(update(FaceScore).values(
+        personalized_score=None, pers_model_version=None))
+    session.commit()
     total = session.execute(
         select(func.count()).select_from(FaceIdentity)).scalar_one()
     grand_total = total * 2  # 扫描 + 写入两相
@@ -356,17 +510,12 @@ def apply_version(session: Session, models_dir: Path, version: str,
         if progress_cb:
             progress_cb(min(scanned, total), grand_total)
 
-    # ---- 百分位映射：score = 0.01 + rank/(n-1)·99.98（R14.2/ADR-035）----
-    # 分布无关、保序；raw 并列时按 stable argsort 的 id 顺序稳定打破。
+    # ---- 百分位映射：raw 并列共享平均名次，单对象/全体并列显示中位 50。----
     n = len(ids)
     if n == 0:
         return 0
     raw_arr = np.asarray(raws, dtype=np.float64)
-    order = np.argsort(raw_arr, kind="stable")
-    rank = np.empty(n, dtype=np.float64)
-    rank[order] = np.arange(n, dtype=np.float64)
-    frac = rank / (n - 1) if n > 1 else np.full(n, 0.5)
-    scores = np.round(0.01 + frac * 99.98, 4)
+    scores = percentile_scores(raw_arr)
 
     # ---- 第二遍：分块 UPSERT（id 升序 = 扫描序，直接切片）----
     updated = 0
@@ -404,44 +553,49 @@ def active_version(session: Session) -> str | None:
 
 
 def activate(session: Session, models_dir: Path, version: str,
-             apply_progress=None, aggregate_progress=None) -> dict:
-    """启用版本（R14）：apply 与聚合两相各自的进度回调（activate 任务用）。"""
-    from app.services.kv import set_kv
+             apply_progress=None, aggregate_progress=None, *,
+             evaluation_run_id: int | None = None, model_hash: str | None = None) -> dict:
+    """构建固定模型快照，并在发布事务内重新验证门禁；失败保留旧发布。"""
+    from app.services import preference_evaluations
 
-    previous = active_version(session)
+    previous_run = score_runs.active_run_id(session)
+    model = _load(models_dir, version)
+
+    def validate():
+        if hashlib.sha256((Path(models_dir) / "personalizer" / f"{version}.npz")
+                          .read_bytes()).hexdigest() != model["model_hash"]:
+            raise ValueError("model changed during activation")
+        if model_hash is not None and model_hash != model["model_hash"]:
+            raise ValueError("queued model hash no longer matches")
+        if evaluation_run_id is not None:
+            preference_evaluations.require_activation_evaluation(
+                session, version, model["model_hash"], evaluation_run_id)
+
     try:
-        apply_version(session, models_dir, version, progress_cb=apply_progress)
-        set_kv(session, ACTIVE_KEY, version)
-        n = aggregator.recompute_all(session, progress_cb=aggregate_progress)
+        validate()
+        if apply_progress is not None:
+            count = session.execute(select(func.count()).select_from(FaceIdentity)
+                                    .where(FaceIdentity.mean_embedding.is_not(None))).scalar_one()
+            apply_progress(0, count * 2)
+        run = score_runs.build_score_run(session, models_dir, version, model=model)
+        score_runs.materialize_run(session, run.id, expected_previous_run=previous_run,
+                                   before_publish=validate)
     except Exception:
         session.rollback()
-        if previous == version:
-            raise
-        try:
-            if previous is None:
-                session.execute(update(FaceScore).values(
-                    personalized_score=None, pers_model_version=None
-                ).where(FaceScore.pers_model_version == version))
-                session.commit()
-                set_kv(session, ACTIVE_KEY, None)
-            else:
-                apply_version(session, models_dir, previous)
-                set_kv(session, ACTIVE_KEY, previous)
-            aggregator.recompute_all(session)
-        except Exception as restore_error:
-            raise RuntimeError("activation failed and rollback was incomplete") from restore_error
         raise
-    return {"version": version, "videos_recomputed": n}
+    if apply_progress is not None:
+        total = run.expected_identities * 2
+        apply_progress(total, total)
+    if aggregate_progress is not None:
+        aggregate_progress(run.expected_videos, run.expected_videos)
+    return {"version": version, "videos_recomputed": run.expected_videos,
+            "score_run_id": run.id}
 
 
 def deactivate(session: Session, aggregate_progress=None) -> int:
-    from app.services.kv import set_kv
-    set_kv(session, ACTIVE_KEY, None)
-    session.execute(
-        update(FaceScore).values(personalized_score=None, pers_model_version=None)
-    )
-    session.commit()
-    return aggregator.recompute_all(session, progress_cb=aggregate_progress)
+    score_runs.deactivate_active_run(session)
+    return len(set(session.execute(
+        select(FaceIdentity.video_id).distinct()).scalars()))
 
 
 def _json_safe(obj):
@@ -522,6 +676,12 @@ def import_version(models_dir: Path, payload: bytes) -> dict:
             f"feature dimension mismatch: archive has {dim}, this Sophos expects "
             f"{FEATURE_DIM} (export likely from a version with a different "
             f"feature layout)")
+    if meta.get("feature_schema") != FEATURE_SCHEMA_ID:
+        raise ValueError("model archive feature schema is incompatible")
+    if meta.get("label_schema") != EXPECTED_LABEL_SCHEMA:
+        raise ValueError("model archive label schema is incompatible")
+    if meta.get("output") != "linear":
+        raise ValueError("model archive output contract is incompatible")
     if _VERSION_RE.fullmatch(str(meta.get("version") or "")) is None:
         raise ValueError("meta.json is missing a valid 'version' field")
 
@@ -532,7 +692,8 @@ def import_version(models_dir: Path, payload: bytes) -> dict:
     version = original if original not in taken else f"v{max((int(s[1:]) for s in taken), default=0) + 1}"
     meta = {**meta, "version": version}
     np.savez(out_dir / f"{version}.npz", w=w, b=np.float32(b),
-             x_mean=x_mean, x_std=x_std)
+             x_mean=x_mean, x_std=x_std,
+             **({"training_manifest": z["training_manifest"]} if "training_manifest" in z else {}))
     (out_dir / f"{version}.meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     return meta

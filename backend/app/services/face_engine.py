@@ -91,6 +91,14 @@ class FaceSample:
     base_score: float | None = None  # M4：流水线注入的颜值分（0-100）
 
 
+@dataclass(frozen=True)
+class ClipProbabilities:
+    female_probability: float
+    frontal_probability: float
+    profile_probability: float
+    occlusion_probability: float
+
+
 def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.4) -> list[int]:
     order = scores.argsort()[::-1]
     keep: list[int] = []
@@ -232,8 +240,8 @@ def quality_score(img_bgr: np.ndarray, bbox: tuple[float, float, float, float]) 
 # ---------------- R1(P2)：截断 / 姿态 / 遮挡启发式 ----------------
 
 def is_truncated(bbox: tuple[float, float, float, float],
-                 frame_w: int, frame_h: int, ratio: float = 0.2) -> bool:
-    """bbox 任一边出画超过自身边长 ratio（默认 20%）→ 不完整人脸，剔除。"""
+                 frame_w: int, frame_h: int, ratio: float = 0.05) -> bool:
+    """bbox 任一边出画超过自身边长 ratio（默认 5%）→ 不完整人脸，剔除。"""
     x1, y1, x2, y2 = bbox
     w_box, h_box = x2 - x1, y2 - y1
     over_l = max(0.0, -x1)
@@ -244,7 +252,7 @@ def is_truncated(bbox: tuple[float, float, float, float],
             or over_t > ratio * h_box or over_b > ratio * h_box)
 
 
-def kps_outside(kps: np.ndarray, frame_w: int, frame_h: int, tol: float = 2.0) -> bool:
+def kps_outside(kps: np.ndarray, frame_w: int, frame_h: int, tol: float = 0.5) -> bool:
     """任一关键点出画（±tol 容差）→ 脸明显不完整（R2：治"明显看不全"）。"""
     xs, ys = kps[:, 0], kps[:, 1]
     return bool((xs < -tol).any() or (ys < -tol).any()
@@ -272,14 +280,14 @@ def square_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, float],
     return cv2.resize(canvas, (size, size))
 
 
-# R3：缩略图人像取景比例（相对 bbox 自身边长）——头顶 +20%、两侧各 +20%、向下 +80%
-PORTRAIT_TOP, PORTRAIT_SIDE, PORTRAIT_BOTTOM = 0.20, 0.20, 0.80
+# R3：缩略图人像取景比例（相对 bbox 自身边长）——头顶 +45%、两侧各 +20%、向下 +80%
+PORTRAIT_TOP, PORTRAIT_SIDE, PORTRAIT_BOTTOM = 0.45, 0.20, 0.80
 PORTRAIT_HEIGHT = 320  # 缩略图输出高度（评分卡片显示 280px，留余量）
 
 
 def portrait_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, float],
                   height: int = PORTRAIT_HEIGHT) -> np.ndarray:
-    """人像取景裁剪（R3）：bbox 按头顶+20%/两侧各+20%/向下+80% 外扩（越界截断于画幅），
+    """人像取景裁剪（R3）：bbox 按头顶+45%/两侧各+20%/向下+80% 外扩（越界截断于画幅），
     按比例缩放到目标高度。用于缩略图展示（审美观感），不用于特征/打分输入。
     """
     h, w = img_bgr.shape[:2]
@@ -502,8 +510,8 @@ class FaceEngine:
             yaw = math.degrees(math.atan2(-r[2, 0], sy))
         return round(yaw, 2), round(pitch, 2)
 
-    def clip_probs(self, crop_bgr: np.ndarray) -> tuple[float, float, float]:
-        """CLIP 零样本 → (female_prob, profile_prob, occluded_prob)。
+    def clip_probs(self, crop_bgr: np.ndarray) -> ClipProbabilities:
+        """CLIP 零样本具名概率；pose 第 0 类是 frontal，不是 profile。
 
         预处理：RGB、/255、CLIP 官方 mean/std、224×224（输入须为 square_crop 产物）。
         ONNX 输出 pooler_output[768] → visual_projection[512,768] 投影至共享空间；
@@ -528,8 +536,12 @@ class FaceEngine:
             probs = e / e.sum()
             return float(probs[0])  # 第 0 类 = female / frontal / clear
 
-        return (_pair(p["gender"]), _pair(p["pose"]),
-                round(1.0 - _pair(p["occlusion"]), 4))  # 第三值 = 遮挡概率
+        frontal_probability = _pair(p["pose"])
+        return ClipProbabilities(
+            female_probability=_pair(p["gender"]),
+            frontal_probability=frontal_probability,
+            profile_probability=round(1.0 - frontal_probability, 4),
+            occlusion_probability=round(1.0 - _pair(p["occlusion"]), 4))
 
     # ---- 组合流水线：单帧 → 候选样本（性别裁决上移至 identity 级，R1/ADR-014）----
     def process_frame(self, img_bgr: np.ndarray, timestamp_sec: float = 0.0,
@@ -569,10 +581,10 @@ class FaceEngine:
             occ = occlusion_score(aligned)
             if self.clip_ready:
                 crop = square_crop(img_bgr, det.bbox)
-                clip_fp, clip_pp, _clip_occ = self.clip_probs(crop)
+                clip = self.clip_probs(crop)
                 # 注：CLIP occluded 在紧裁剪上误报高（lena 实测 0.795），不作遮挡依据，
                 # 仅记录返回值供审计；遮挡判定维持下半区纹理启发式（R2 结论）。
-                if clip_pp > clip_profile_max:
+                if clip.profile_probability > clip_profile_max:
                     continue  # R2：CLIP 判近背面剪影 → 剔除
 
             samples.append(FaceSample(
@@ -582,7 +594,8 @@ class FaceEngine:
                 aligned=aligned, embedding=self.embed(aligned),
                 pose_yaw=yaw, pose_pitch=pitch, pose_class=pose_class,
                 occlusion_score=occ,
-                clip_female_prob=clip_fp, clip_profile_prob=clip_pp,
+                clip_female_prob=clip.female_probability,
+                clip_profile_prob=clip.profile_probability,
                 source_frame=source_frame))
         return samples
 

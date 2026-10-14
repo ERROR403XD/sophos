@@ -25,6 +25,9 @@ frontend/dist/
 Thumbs.db
 .DS_Store
 *.log
+$null
+1.26
+*.png
 .idea/
 .vscode/
 @eaDir/

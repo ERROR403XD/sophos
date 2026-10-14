@@ -160,6 +160,20 @@ job / kv_setting：独立表
 索引：`(winner_identity_id)`、`(loser_identity_id)`。
 约束：winner ≠ loser；允许同一对多次对比（训练时全部参与、等权）。
 
+### 2.10 S1 数据底座（2.0 追加）
+
+S1 先追加事件层，不替换现有 `user_rating` / `pair_comparison` 读写通道：
+
+| 表 | 说明 |
+| --- | --- |
+| `media_source` / `source_revision` | 媒体来源与技术指纹；legacy 使用 `legacy-technical-v1`，不伪造内容 SHA。 |
+| `feedback_subject` | 显式区分 `video_identity` / `analysis_face`，并保留 legacy identity 映射。 |
+| `stimulus_revision` | 用户当时看到的代表缩略图 SHA-256；缺失时显式 `stimulus_unavailable`。 |
+| `feedback_event` | score/thumbs/pair 的不可变事件，含 legacy 唯一 ID，用于幂等增量追平。 |
+| `identity_lineage` | 预留 old/new、split/merge/unavailable 关系；关联不代表授权标签迁移。 |
+
+启动与测试均执行幂等 backfill：新增旧对象、缩略图或反馈后重复执行，只补差量；旧表数据不删除。
+
 ## 3. 保留与清理策略
 
 | 数据 | 策略 |

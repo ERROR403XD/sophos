@@ -1,35 +1,29 @@
 <template>
-  <div style="max-width:900px; margin:0 auto">
-    <el-card shadow="never" style="margin-bottom:16px">
-      <template #header>分析外部视频 / 图片</template>
-      <div style="font-size:12px; color:#909399; margin-bottom:10px">
-        一次性分析打分，不会加入视频库或面容库
-      </div>
+  <div class="analyze-workspace">
+    <el-card class="upload-panel" shadow="never" style="margin-bottom:16px">
+      <template #header><span class="card-heading"><AppIcon name="upload" />上传视频 / 图片</span></template>
       <el-upload drag :show-file-list="false" :http-request="doUpload"
                  accept="video/*,image/*,.mkv,.mp4,.avi,.mov,.ts,.wmv,.flv,.webm,.jpg,.jpeg,.png,.webp,.bmp"
                  :disabled="!!running">
-        <div style="padding:16px 0">
-          <div style="font-size:14px">拖拽视频或图片到此处，或点击选择文件</div>
-          <div style="font-size:12px; color:#c0c4cc; margin-top:4px">
-            大文件上传请保持页面打开；也可以把文件直接拷到投放目录 data/inbox/
-          </div>
+        <div class="upload-content"><AppIcon name="upload" />
+          <div style="font-size:14px">拖拽或选择文件</div>
         </div>
       </el-upload>
       <el-progress v-if="uploadPct > 0 && uploadPct < 100" :percentage="uploadPct"
                    style="margin-top:10px" />
     </el-card>
 
-    <el-card shadow="never" style="margin-bottom:16px">
+    <el-card class="inbox-panel" shadow="never" style="margin-bottom:16px">
       <template #header>
         <div style="display:flex; justify-content:space-between; align-items:center">
-          <span>投放目录待分析</span>
+          <span>投放目录</span>
           <el-button size="small" @click="loadInbox">刷新</el-button>
         </div>
       </template>
-      <el-empty v-if="!inbox.length" description="投放目录为空（data/inbox/）" :image-size="60" />
-      <div v-else class="row-list">
-        <div v-for="f in inbox" :key="f.filename" class="row-item">
-          <div class="row-name">
+      <el-empty v-if="!inbox.length" description="data/inbox/ 为空" :image-size="60" />
+      <div v-else class="analysis-row-list">
+        <div v-for="f in inbox" :key="f.filename" class="analysis-row-item">
+          <div class="analysis-row-name">
             {{ f.filename }} <span style="color:#c0c4cc">（{{ fmtSize(f.size_bytes) }}）</span>
           </div>
           <el-button size="small" type="primary" :disabled="!!running"
@@ -38,15 +32,15 @@
       </div>
     </el-card>
 
-    <el-card v-if="running" shadow="never" style="margin-bottom:16px">
-      <template #header>分析进行中</template>
+    <el-card class="analysis-progress-panel" v-if="running" shadow="never" style="margin-bottom:16px">
+      <template #header>分析中</template>
       <el-progress :percentage="jobPct" :indeterminate="!running.total" :duration="2" />
       <div style="margin-top:6px; color:#909399; font-size:13px">
         抽帧并识别面容中…{{ running.total ? `（${running.done} / ${running.total} 帧）` : '' }}
       </div>
     </el-card>
 
-    <el-card v-if="result" shadow="never" style="margin-bottom:16px">
+    <el-card class="analysis-result-panel" v-if="result" shadow="never" style="margin-bottom:16px">
       <template #header>
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px">
           <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap">分析结果 · {{ result.filename }}</span>
@@ -81,21 +75,34 @@
               {{ fmtTime(f.timestamp_sec) }}
             </span>
           </div>
+          <div class="score-row">
+            <el-button v-for="n in 10" :key="n" size="small"
+                       :disabled="ratingFace === f"
+                       @click="rateFace(f, n)">{{ n }}</el-button>
+          </div>
+          <div class="thumb-row">
+            <el-button size="small" type="success"
+                       :disabled="ratingFace === f"
+                       @click="rateFace(f, 'up')">👍</el-button>
+            <el-button size="small" type="danger"
+                       :disabled="ratingFace === f"
+                       @click="rateFace(f, 'down')">👎</el-button>
+          </div>
         </div>
       </div>
     </el-card>
 
-    <el-card shadow="never">
+    <el-card class="analysis-history-panel" shadow="never">
       <template #header>
         <div style="display:flex; justify-content:space-between; align-items:center">
           <span>历史分析</span>
           <el-button size="small" @click="loadHistory">刷新</el-button>
         </div>
       </template>
-      <el-empty v-if="!history.length" description="还没有分析记录" :image-size="60" />
-      <div v-else class="row-list">
-        <div v-for="h in history" :key="h.token" class="row-item">
-          <div class="row-name">
+      <el-empty v-if="!history.length" description="暂无分析记录" :image-size="60" />
+      <div v-else class="analysis-row-list">
+        <div v-for="h in history" :key="h.token" class="analysis-row-item">
+          <div class="analysis-row-name">
             {{ h.filename }}
             <el-tag v-if="h.media_type === 'image'" size="small" type="info" effect="plain"
                     style="margin-left:4px">图片</el-tag>
@@ -126,6 +133,7 @@ const history = ref([])
 const result = ref(null)
 const uploadPct = ref(0)
 const running = ref(null)  // { id, done, total, status }
+const ratingFace = ref(null)
 let timer = null
 
 const jobPct = computed(() => (running.value && running.value.total
@@ -217,6 +225,22 @@ async function viewResult(token) {
   catch (e) { ElMessage.error(errText(e)) }
 }
 
+async function rateFace(face, value) {
+  ratingFace.value = face
+  try {
+    const response = await api.post(
+      `/analyze/${result.value.token}/face_${face.index}/rating`,
+      { type: typeof value === 'number' ? 'score' : 'thumbs', value })
+    face.my_rating = response.data.my_rating
+    ElMessage.success(typeof value === 'number' ? `已评分 ${value} 分` :
+                      value === 'up' ? '已好评' : '已差评')
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    ratingFace.value = null
+  }
+}
+
 async function removeResult(token) {
   try {
     await api.delete(`/analyze/${token}`)
@@ -233,14 +257,14 @@ onMounted(async () => {
 onUnmounted(() => clearInterval(timer))
 </script>
 
-<style>
+<style scoped>
 /* R6.3 分析页：待分析行列表 + 结果面容网格（自适应列数） */
-.row-list { display: flex; flex-direction: column; gap: 8px; }
-.row-item {
+.analysis-row-list { display: flex; flex-direction: column; gap: 8px; }
+.analysis-row-item {
   display: flex; justify-content: space-between; align-items: center; gap: 10px;
   padding: 8px 10px; border: 1px solid #ebeef5; border-radius: 6px;
 }
-.row-name { font-size: 13px; color: #303133; word-break: break-all; min-width: 0; }
+.analysis-row-name { font-size: 13px; color: #303133; word-break: break-all; min-width: 0; }
 .face-grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px;
 }
@@ -248,4 +272,8 @@ onUnmounted(() => clearInterval(timer))
   width: 100%; display: block; border-radius: 8px; background: #f5f7fa; aspect-ratio: 3/4; object-fit: cover;
 }
 .face-meta { margin-top: 4px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.score-row { margin-top: 8px; display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+.score-row .el-button { margin-left: 0; padding: 5px 0; width: 100%; }
+.thumb-row { margin-top: 8px; display: flex; gap: 6px; }
+.thumb-row .el-button { flex: 1; margin-left: 0; }
 </style>

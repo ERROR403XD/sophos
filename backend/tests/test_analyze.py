@@ -10,7 +10,7 @@ import time
 import pytest
 from sqlalchemy import func, select
 
-from app.db.models import Face, FaceIdentity, Video
+from app.db.models import AnalysisFace, Face, FaceIdentity, UserRating, Video
 from app.services.frame_sampler import locate_ffmpeg
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -78,6 +78,29 @@ def test_analyze_upload_rejects_unsupported_types_and_oversize(client, monkeypat
     assert client.get("/api/analyze/inbox").json()["items"] == []
 
 
+def test_analyze_face_manual_rating_uses_negative_identity(client, db):
+    face = AnalysisFace(token="123456789012", face_index=0,
+                        embedding=b"\0" * 8, base_score=70.0,
+                        rep_quality=0.5)
+    db.add(face)
+    db.commit()
+
+    ok = client.post("/api/analyze/123456789012/face_0/rating",
+                     json={"type": "score", "value": 8})
+    assert ok.status_code == 200
+    assert ok.json()["my_rating"] == "8"
+    rating = db.query(UserRating).one()
+    assert rating.identity_id == -face.id
+    assert (rating.rating_type, rating.rating_value) == ("score", "8")
+
+    assert client.post("/api/analyze/123456789012/face_1/rating",
+                       json={"type": "score", "value": 8}).status_code == 404
+    assert client.post("/api/analyze/123456789012/face_0/rating",
+                       json={"type": "score", "value": 11}).status_code == 400
+    stats = client.get("/api/ratings/stats").json()
+    assert stats["unique_faces_rated"] == 1
+
+
 def test_analyze_inbox_path_traversal_and_symlinks_are_rejected(client):
     from app.config import settings
 
@@ -113,11 +136,11 @@ def test_analyze_delete_rejects_symlink_and_malicious_result_paths(client):
     from app.config import settings
 
     outside_dir = settings.data_dir / "outside-analysis"
-    outside_dir.mkdir(parents=True)
+    outside_dir.mkdir(parents=True, exist_ok=True)
     outside_file = settings.data_dir / "outside.mp4"
     outside_file.write_bytes(b"protected")
     analysis = settings.data_dir / "analyze"
-    analysis.mkdir(parents=True)
+    analysis.mkdir(parents=True, exist_ok=True)
     (analysis / "111111111111").symlink_to(outside_dir)
     (outside_dir / "result.json").write_text(
         '{"token":"111111111111","filename":"linked.mp4"}', encoding="utf-8")

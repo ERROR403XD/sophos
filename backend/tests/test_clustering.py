@@ -118,6 +118,18 @@ def test_merge_cooccurrence_forbids_layer2():
     assert len(merged2) == 1
 
 
+def test_initial_cluster_splits_same_frame_samples():
+    a = _cluster([1, 0, 0, 0], 4, seed=61)
+    embs = np.vstack([a, a])
+    timestamps = [1.0, 2.0, 1.0, 2.0] * 2
+
+    groups = cluster_embeddings(
+        embs, threshold=0.68, sample_timestamps=timestamps)
+
+    assert all(len(set(timestamps[i] for i in group)) == 1 for group in groups)
+    assert sorted(i for group in groups for i in group) == list(range(8))
+
+
 def test_merge_cooccurrence_forbids_even_strong_similarity():
     """同帧共现一票否决优先于高置信层：余弦 ≈0.93 也不合并（PLAN §5）。"""
     a = _cluster([1, 0, 0, 0], 3, seed=51)

@@ -1,6 +1,10 @@
 """接续训练 API（M6）；R11 增加个性化模型导出/导入。"""
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+import hashlib
+from typing import Annotated
+
+from fastapi import APIRouter, Body, Depends, HTTPException, UploadFile
 from fastapi.responses import Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -25,7 +29,6 @@ def start_train(db: Session = Depends(get_db)) -> dict:
 def train_status(db: Session = Depends(get_db)) -> dict:
     """最新一次训练任务 + 当前启用版本。"""
     from app.db.models import Job
-    from sqlalchemy import select
     job_row = db.execute(
         select(Job).where(Job.type == "train").order_by(Job.id.desc()).limit(1)
     ).scalar_one_or_none()
@@ -47,17 +50,28 @@ def versions(db: Session = Depends(get_db)) -> dict:
 
 
 @router.post("/activate/{version}", status_code=202)
-def activate_version(version: str, db: Session = Depends(get_db)) -> dict:
-    """启用个性化模型（R14 任务化）：apply 全库个性化分 + 聚合重算在 interactive
-    池后台执行（大库分钟级，不再占住 HTTP 请求）；202 返回 job，前端轮询进度。"""
+def activate_version(version: str,
+                    evaluation_run_id: Annotated[int, Body(embed=True)],
+                     db: Session = Depends(get_db)) -> dict:
+    """显式启用模型；必须引用同版本、同模型哈希的独立评估 run。"""
     if not personalizer.version_exists(settings.final_models_dir(), version):
         raise HTTPException(status_code=404, detail={
             "code": "NOT_FOUND", "message": f"version not found: {version}"})
-    if has_active_job(db, "activate"):
+    from app.services.preference_evaluations import require_activation_evaluation
+    model_path = settings.final_models_dir() / "personalizer" / f"{version}.npz"
+    model_hash = hashlib.sha256(model_path.read_bytes()).hexdigest()
+    try:
+        require_activation_evaluation(db, version, model_hash, evaluation_run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "EVALUATION_GATE_FAILED", "message": str(exc)}) from exc
+    if has_active_job(db, "activate") or has_active_job(db, "deactivate"):
         raise HTTPException(status_code=409, detail={
             "code": "ACTIVATE_RUNNING",
             "message": "an activate/deactivate job is already queued/running"})
-    job = submit_job(db, "activate", {"version": version})
+    job = submit_job(db, "activate", {
+        "version": version, "evaluation_run_id": evaluation_run_id,
+        "model_hash": model_hash})
     return {"job": job_detail(job)}
 
 

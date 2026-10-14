@@ -48,6 +48,9 @@ POOLS: dict[str, str] = {
     "analyze": "interactive",
     "activate": "interactive",     # R14：启用/停用模型（apply+聚合，大库分钟级）
     "deactivate": "interactive",
+    "shadow_extract": "batch",
+    "shadow_score": "batch",
+    "feature_cache": "interactive",
 }
 _BATCH_POOL = "batch"
 
@@ -121,6 +124,18 @@ def submit_job(session: Session, job_type: str, params: dict | None = None) -> J
     session.refresh(job)
     _queues[POOLS.get(job_type, _BATCH_POOL)].put(job.id)
     return job
+
+
+def submit_jobs(session: Session, job_type: str, params_list: list[dict]) -> list[Job]:
+    jobs = [Job(type=job_type, status="queued",
+                params=json.dumps(params, ensure_ascii=False))
+            for params in params_list]
+    session.add_all(jobs)
+    session.commit()
+    for job in jobs:
+        session.refresh(job)
+        _queues[POOLS.get(job_type, _BATCH_POOL)].put(job.id)
+    return jobs
 
 
 def has_active_job(session: Session, job_type: str) -> bool:

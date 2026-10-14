@@ -32,6 +32,9 @@ from pathlib import Path  # noqa: E402
 
 
 def test_topk_mean_and_bystander_filter(db):
+    from app.config import settings
+
+    monkeypatch_topk = 3
     v = _mk_video(db, "X:/v/a.mp4")
     _mk_identity(db, v, base=90, n_samples=1, rep_quality=0.1)  # 路人：样本少且质量差
     _mk_identity(db, v, base=80, n_samples=3, rep_quality=0.8)
@@ -39,7 +42,12 @@ def test_topk_mean_and_bystander_filter(db):
     _mk_identity(db, v, base=60, n_samples=2)
     _mk_identity(db, v, base=50, n_samples=2)
 
-    info = aggregator.recompute_video(db, v.id)
+    original_topk = settings.topk
+    settings.topk = monkeypatch_topk
+    try:
+        info = aggregator.recompute_video(db, v.id)
+    finally:
+        settings.topk = original_topk
     assert info["eligible"] == 4
     assert info["base"] == round((80 + 70 + 60) / 3, 2)
 
@@ -74,6 +82,10 @@ def test_recompute_overwrites(db):
 
 
 def test_active_personalized_scores_select_topk_and_stale_scores_are_ignored(db):
+    from app.config import settings
+
+    original_topk = settings.topk
+    settings.topk = 3
     v = _mk_video(db, "X:/v/personalized.mp4")
     identities = [
         _mk_identity(db, v, base=50, n_samples=2),
@@ -92,18 +104,66 @@ def test_active_personalized_scores_select_topk_and_stale_scores_are_ignored(db)
     db.add(KVSetting(key="active_pers_model", value='"v1"'))
     db.commit()
 
-    info = aggregator.recompute_video(db, v.id)
-    row = db.get(VideoScore, v.id)
-    top_ids = [item["identity_id"] for item in json.loads(row.topk_detail)]
-    assert top_ids == [identities[3].id, identities[0].id, identities[2].id]
-    assert info["personalized"] == round((80 + 70 + 65) / 3, 2)
-    assert row.final_score == row.personalized_final
+    try:
+        info = aggregator.recompute_video(db, v.id)
+        row = db.get(VideoScore, v.id)
+        top_ids = [item["identity_id"] for item in json.loads(row.topk_detail)]
+        assert top_ids == [identities[3].id, identities[0].id, identities[2].id]
+        assert info["personalized"] == round((80 + 70 + 65) / 3, 2)
+        assert row.final_score == row.personalized_final
 
-    db.get(KVSetting, "active_pers_model").value = '"v2"'
+        db.get(KVSetting, "active_pers_model").value = '"v2"'
+        db.commit()
+        info = aggregator.recompute_video(db, v.id)
+        row = db.get(VideoScore, v.id)
+        top_ids = [item["identity_id"] for item in json.loads(row.topk_detail)]
+        assert top_ids == [identities[1].id, identities[2].id, identities[3].id]
+        assert info["personalized"] is None
+        assert row.final_score == row.base_final
+    finally:
+        settings.topk = original_topk
+
+
+def test_personalized_topk_is_independent_and_requires_full_coverage(db):
+    from app.config import settings
+
+    original_topk = settings.topk
+    settings.topk = 2
+    v = _mk_video(db, "X:/v/score-contract.mp4")
+    identities = [
+        _mk_identity(db, v, base=10, n_samples=2),
+        _mk_identity(db, v, base=90, n_samples=2),
+        _mk_identity(db, v, base=80, n_samples=2),
+    ]
+    personalized = {identities[0].id: 90.0,
+                    identities[1].id: 50.0,
+                    identities[2].id: 70.0}
+    for identity in identities:
+        score = db.get(FaceScore, identity.id)
+        score.personalized_score = personalized[identity.id]
+        score.pers_model_version = "v1"
+    db.add(KVSetting(key="active_pers_model", value='"v1"'))
     db.commit()
-    info = aggregator.recompute_video(db, v.id)
-    row = db.get(VideoScore, v.id)
-    top_ids = [item["identity_id"] for item in json.loads(row.topk_detail)]
-    assert top_ids == [identities[1].id, identities[2].id, identities[3].id]
-    assert info["personalized"] is None
-    assert row.final_score == row.base_final
+
+    try:
+        info = aggregator.recompute_video(db, v.id)
+        row = db.get(VideoScore, v.id)
+        top_ids = [item["identity_id"] for item in json.loads(row.topk_detail)]
+        assert top_ids == [identities[0].id, identities[2].id]
+        assert info["eligible"] == 3
+        assert info["scored"] == 3
+        assert row.score_model_version == "pers:v1"
+
+        db.get(FaceScore, identities[0].id).personalized_score = None
+        db.commit()
+        info = aggregator.recompute_video(db, v.id)
+        row = db.get(VideoScore, v.id)
+        top_ids = [item["identity_id"] for item in json.loads(row.topk_detail)]
+        assert top_ids == [identities[1].id, identities[2].id]
+        assert info["eligible"] == 3
+        assert info["scored"] == 2
+        assert info["personalized"] == 60.0
+        assert row.final_score == row.base_final
+        assert row.score_model_version == "base:t"
+    finally:
+        settings.topk = original_topk

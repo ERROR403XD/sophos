@@ -1,13 +1,13 @@
 <template>
   <el-drawer v-model="visible" :size="ui.isMobile ? '100%' : '760px'"
-             :with-header="true" destroy-on-close class="video-face-drawer"
+             :with-header="true" destroy-on-close class="video-face-drawer" :class="{ 'mobile-face-drawer': ui.isMobile }"
              @open="onOpen" @closed="onClosed">
     <template #header>
       <div class="face-drawer-title">{{ video?.filename || '视频面容' }}</div>
     </template>
     <div class="face-drawer-body">
       <div class="face-toolbar">
-        <span>共 {{ total }} 个面容 · 逐个评分只影响对应面容</span>
+        <span>共 {{ total }} 个面容</span>
         <div>
           <el-button size="small" type="success" plain :disabled="!total || bulkRating"
                      @click="rateAll('up')">整体好评</el-button>
@@ -17,7 +17,7 @@
       </div>
 
       <div v-loading="loading" class="face-grid">
-        <el-empty v-if="!items.length && !loading" description="该视频暂无提取面容"
+        <el-empty v-if="!items.length && !loading" description="暂无面容"
                   :image-size="70" />
         <el-card v-for="face in items" :key="face.id" shadow="never" class="face-card">
           <img :src="face.rep_thumb" class="face-thumb" loading="lazy" alt="面容缩略图" />
@@ -45,7 +45,7 @@
       </div>
 
       <el-pagination v-if="total > pageSize" small layout="prev, pager, next"
-                     :total="total" :page-size="pageSize"
+                     :total="total" :page-size="pageSize" :pager-count="ui.isMobile ? 5 : 7"
                      v-model:current-page="page" @current-change="loadFaces" />
     </div>
   </el-drawer>

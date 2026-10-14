@@ -8,7 +8,7 @@
  *   （stale-while-revalidate，哈希文件名天然可长期缓存）；
  * - 缓存名带版本，新 SW 激活时清掉旧版本。改动 SW 后升版本号即可强制刷新。
  */
-const CACHE = 'sophos-v1';
+const CACHE = 'sophos-ui-20261013-prod7';
 const SHELL = '/';
 
 self.addEventListener('install', (event) => {

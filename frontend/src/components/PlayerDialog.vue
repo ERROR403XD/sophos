@@ -4,13 +4,13 @@
              :width="'860px'" @close="close" destroy-on-close class="player-dialog">
     <div class="player-dialog-body">
       <div v-if="state.mode" class="mode-bar">
-        <el-tag v-if="state.mode === 'direct'" type="success" effect="plain">直出播放</el-tag>
-        <el-tag v-else-if="state.mode === 'remux'" type="primary" effect="plain">重封装播放（秒开）</el-tag>
+        <el-tag v-if="state.mode === 'direct'" type="success" effect="plain">直出</el-tag>
+        <el-tag v-else-if="state.mode === 'remux'" type="primary" effect="plain">重封装</el-tag>
         <el-tag v-else-if="state.mode === 'transcode'" type="warning" effect="plain">
-          转码播放中，首次加载稍慢
+          转码中
         </el-tag>
-        <el-tag v-if="state.fellBack" type="danger" effect="plain">已自动切换转码（直出失败）</el-tag>
-        <el-tag v-if="state.seeking" type="info" effect="plain">跳转中…（服务端定位）</el-tag>
+        <el-tag v-if="state.fellBack" type="danger" effect="plain">已切换转码</el-tag>
+        <el-tag v-if="state.seeking" type="info" effect="plain">跳转中…</el-tag>
         <el-button size="small" text @click="toggleFullscreen">全屏</el-button>
       </div>
       <div ref="artRef" class="player-box"
@@ -409,7 +409,7 @@ function mountPlayer(attempt = 0) {
     const v = art?.video
     if (!v || bufferedCovers(v, t)) return
     if (seekTimer) clearTimeout(seekTimer)  // 连续拖动只取最后落点
-    seekTimer = setTimeout(() => hotSwapTo(timeBase + t), 250)
+    seekTimer = setTimeout(() => hotSwapTo(timeBase + t), 600)
   })
   // direct 档有真 Range：起播后直接跳到目标时间点（如评分页面容所在时刻）。
   // 只应用一次：fallback 换流后的 loadedmetadata 若重放会把时间轴跳乱。
@@ -644,7 +644,7 @@ function onSeeking() {
     // R7：叠加时间轴基准——`?ss=T` 起播的流 currentTime 从 0 计，拖到条上
     // 位置 t 对应源内容 timeBase+t（否则落点偏早 timeBase 秒）
     hotSwapTo(timeBase + t)
-  }, 250)
+  }, 600)
 }
 
 // R10：HLS 前沿容差。目标位置只超前转码前沿不到一个切片时交还原生 seek——

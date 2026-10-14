@@ -4,7 +4,7 @@ import time
 
 from sqlalchemy import select
 
-from app.db.models import Video
+from app.db.models import MediaSource, SourceRevision, Video
 from app.services.scanner import scan_all
 
 
@@ -30,10 +30,14 @@ def test_scan_incremental(db, tmp_path):
     assert set(rows) == {"a.mp4", "b.webm"}
     assert all(v.status == "pending" for v in rows.values())
     assert rows["a.mp4"].size_bytes == 100
+    assert db.query(MediaSource).count() == 2
+    assert db.query(SourceRevision).filter_by(is_current=1).count() == 2
+    initial_revisions = db.query(SourceRevision).count()
 
     # 无变化 → unchanged
     r2 = scan_all([str(root)], db)
     assert (r2.added, r2.changed, r2.missing, r2.unchanged) == (0, 0, 0, 2)
+    assert db.query(SourceRevision).count() == initial_revisions
 
     # size+mtime 变化 → changed，状态回 pending 重处理
     f = root / "a.mp4"
@@ -41,6 +45,7 @@ def test_scan_incremental(db, tmp_path):
     os.utime(f, (time.time() + 10, time.time() + 10))
     r3 = scan_all([str(root)], db)
     assert (r3.added, r3.changed) == (0, 1)
+    assert db.query(SourceRevision).count() == initial_revisions + 1
     db.expire_all()
     assert _rows(db)["a.mp4"].status == "pending"
 

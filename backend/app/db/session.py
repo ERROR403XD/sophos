@@ -21,7 +21,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
 from app.db.migrations import run_migrations
-from app.db.models import Base
+from app.db.models import (Base, ExtractionRun, ShadowIdentity, ShadowObservation,
+                           ShadowIdentityScore, ShadowObservationScore,
+                           ShadowScoreRun, PreferenceEvaluationRun,
+                           PreferenceEvaluationResult, FeatureCacheRun,
+                           IdentityFeatureCache)
 
 _engine: Engine | None = None
 SessionLocal: sessionmaker[Session] | None = None
@@ -86,7 +90,18 @@ def init_engine(settings: Settings) -> Engine:
         connect_args={"check_same_thread": False, "timeout": 30},
     )
     Base.metadata.create_all(_engine)
+    Base.metadata.create_all(_engine, tables=[
+        ExtractionRun.__table__, ShadowObservation.__table__, ShadowIdentity.__table__])
+    Base.metadata.create_all(_engine, tables=[
+        ShadowScoreRun.__table__, ShadowObservationScore.__table__,
+        ShadowIdentityScore.__table__])
+    Base.metadata.create_all(_engine, tables=[
+        PreferenceEvaluationRun.__table__, PreferenceEvaluationResult.__table__])
+    Base.metadata.create_all(_engine, tables=[
+        FeatureCacheRun.__table__, IdentityFeatureCache.__table__])
     run_migrations(_engine)  # R1：对已存在的表补新列（幂等）
+    from app.services import s1_foundation
+    s1_foundation.initialize(_engine, settings.data_dir)
     SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False, autoflush=False)
     return _engine
 

@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Video
+from app.services.source_revisions import ensure_video_revision
 from app.services.streamer import probe_codec, probe_duration, sniff_container
 
 VIDEO_EXTS = {
@@ -72,6 +73,7 @@ def _scan_root(root: str, session: Session, existing: dict[str, Video],
         seen.add(p)
         st = f.stat()
         row = existing.get(p)
+        needs_revision = True
         if row is None:
             row = Video(path=p, filename=f.name, dir_path=_norm(root_path),
                         size_bytes=st.st_size, mtime=st.st_mtime, status="pending")
@@ -99,9 +101,13 @@ def _scan_root(root: str, session: Session, existing: dict[str, Video],
         else:
             # R9 存量回填：老库无 container 列（迁移补空）——文件头嗅探极便宜，
             # 借用一次扫描把全库补上，免去用户"重扫才修播放"的额外步骤
-            if row.container is None:
+            needs_revision = row.container is None
+            if needs_revision:
                 row.container = sniff_container(str(f))
             report.unchanged += 1
+
+        if needs_revision:
+            ensure_video_revision(session, row)
 
 
 def _mark_missing(session: Session, seen: set[str], report: ScanReport) -> None:
@@ -112,6 +118,7 @@ def _mark_missing(session: Session, seen: set[str], report: ScanReport) -> None:
         if not Path(row.path).is_file():
             row.status = "missing"
             row.status_msg = "file not found on disk"
+            ensure_video_revision(session, row)
             report.missing += 1
 
 

@@ -143,8 +143,24 @@ def test_side_rep_identity_kept_when_allowed(db, video, monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "allow_side_rep", True)
+    monkeypatch.setattr(settings, "require_frontal_rep", False)
     samples = [_sample(0, quality=0.9, pose_class="side", base_score=80.0)]
     assert _persist_groups(db, video, samples, [[0]]) == 1
+
+
+def test_full_occluded_identity_rejected(db, video):
+    samples = [_sample(0, occlusion_score=0.9, quality=0.8, base_score=70.0),
+               _sample(1, occlusion_score=0.95, quality=0.6, base_score=65.0)]
+    assert _persist_groups(db, video, samples, [[0, 1]]) == 0
+    assert db.execute(select(FaceIdentity)).scalars().all() == []
+
+
+def test_near_rep_rejected_when_frontal_required(db, video, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "require_frontal_rep", True)
+    samples = [_sample(0, quality=0.9, pose_class="near", base_score=80.0)]
+    assert _persist_groups(db, video, samples, [[0]]) == 0
 
 
 def test_single_sample_stricter_threshold(db, monkeypatch):
@@ -161,22 +177,13 @@ def test_single_sample_stricter_threshold(db, monkeypatch):
 # ---------------- P2/P3：入库整理（rep 优选 / 修剪 / 遮挡） ----------------
 
 def test_persist_full_occluded_identity(db, video):
-    """整组无干净样本：入库但 mean_embedding 为空 + fully-occluded 标记。"""
+    """整组无干净样本：宁缺毋滥，不入库。"""
     samples = [_sample(0, occlusion_score=0.9, quality=0.8, base_score=70.0),
                _sample(1, occlusion_score=0.95, quality=0.6, base_score=65.0)]
-    n = _persist_groups(db, video, samples, [[0, 1]])
-    db.commit()
-    assert n == 1
-    ident = db.execute(select(FaceIdentity)).scalars().one()
-    assert ident.mean_embedding is None
-    assert ident.occluded == 1 and ident.occluded_source == "auto"
-    assert ident.n_samples == 2
-    # 样本行照常入库（库内保留语义），遮挡分随行记录
-    faces = db.execute(select(Face)).scalars().all()
-    assert len(faces) == 2
-    assert {f.occlusion_score for f in faces} == {0.9, 0.95}
-    # 评分照常入库（页面展示/统计用）
-    assert db.execute(select(FaceScore)).scalars().one().base_score == 70.0
+    assert _persist_groups(db, video, samples, [[0, 1]]) == 0
+    assert db.execute(select(FaceIdentity)).scalars().all() == []
+    assert db.execute(select(Face)).scalars().all() == []
+    assert db.execute(select(FaceScore)).scalars().all() == []
 
 
 def test_persist_mean_embedding_uses_clean_samples_only(db, video):
@@ -204,6 +211,21 @@ def test_persist_rep_prefers_clean_frontal_over_blurry_side(db, video):
     rep = db.get(Face, ident.rep_face_id)
     assert rep.pose_class == "frontal"
     assert db.get(FaceScore, ident.id).base_score == 55.0  # base_score 跟随 rep
+
+
+def test_persist_rep_balances_frontal_yaw_and_quality(db, video):
+    """H04：同一姿态档内轻微 yaw 差不得无条件压过清晰度。"""
+    sharper = _sample(0, quality=0.90, pose_class="frontal")
+    sharper.pose_yaw = 15.0
+    straighter = _sample(1, quality=0.50, pose_class="frontal")
+    straighter.pose_yaw = 3.0
+
+    _persist_groups(db, video, [sharper, straighter], [[0, 1]])
+    db.commit()
+
+    identity = db.execute(select(FaceIdentity)).scalars().one()
+    rep = db.get(Face, identity.rep_face_id)
+    assert rep.pose_yaw == 15.0 and rep.quality_score == 0.90
 
 
 def test_persist_prunes_to_top_n_for_mean_embedding(db, video, monkeypatch):
@@ -309,7 +331,7 @@ def test_rescue_picks_best_quality_frontal_cluster(db, monkeypatch):
 
 
 def test_rescue_skips_poor_evidence(db, monkeypatch):
-    """护栏：纯男性 / CLIP 否决 / 侧脸 rep / 过暗（<min_quality×0.5）都不保底。"""
+    """护栏：纯男性 / 侧脸 rep / 过暗（<min_quality×0.5）都不保底。"""
     detailed, rescue = _rescue_inputs(monkeypatch)
 
     # 1) 纯男性证据（fp < 0.50）→ 颗粒无收是正确结果
@@ -317,7 +339,7 @@ def test_rescue_skips_poor_evidence(db, monkeypatch):
     _kept, rejected = detailed([[0]], samples)
     assert rescue(rejected, samples) == []
 
-    # 2) CLIP 第二票 < 0.50（genderage 误判场景）→ 不保
+    # 2) face-only 与 CLIP 双男性证据 → 不保
     samples = [_with_clip(_sample(0, female_prob=0.70, quality=0.6), 0.05)]
     _kept, rejected = detailed([[0]], samples)
     assert rejected and rejected[0]["clip_mean"] == pytest.approx(0.05)
@@ -340,4 +362,14 @@ def test_rescue_multi_sample_cluster_with_clip_ok(db, monkeypatch):
     samples = [_with_clip(_sample(0, female_prob=0.53, quality=0.7), 0.80),
                _with_clip(_sample(1, female_prob=0.56, quality=0.5), 0.62)]
     _kept, rejected = detailed([[0, 1]], samples)
+    assert rescue(rejected, samples) == [[0, 1]]
+
+
+def test_rescue_uses_clip_as_face_only_fallback(db, monkeypatch):
+    """face-only 误判为男性但 CLIP 判女时，保最优面容待复查。"""
+    detailed, rescue = _rescue_inputs(monkeypatch)
+    samples = [_with_clip(_sample(0, female_prob=0.20, quality=0.8), 0.75),
+               _with_clip(_sample(1, female_prob=0.15, quality=0.9), 0.65)]
+    _kept, rejected = detailed([[0, 1]], samples)
+    assert rejected
     assert rescue(rejected, samples) == [[0, 1]]

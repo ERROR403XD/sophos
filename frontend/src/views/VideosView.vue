@@ -1,38 +1,33 @@
 <template>
-  <div>
-    <div style="margin-bottom:12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap">
-      <el-input v-model="q" placeholder="按文件名搜索" clearable :style="ui.isMobile ? 'width:100%' : 'width:220px'"
-                @input="queueSearch" />
-      <el-select v-model="library" clearable filterable placeholder="库（工作目录）"
-                 :style="ui.isMobile ? 'width:100%' : 'width:260px'" @change="applyFilter">
-        <el-option v-for="d in libraryOptions" :key="d" :label="baseName(d)" :value="d" />
-      </el-select>
-      <el-select v-model="status" clearable placeholder="状态" style="width:130px" @change="applyFilter">
-        <el-option v-for="s in ['done', 'pending', 'processing', 'failed', 'missing']"
-                   :key="s" :label="s" :value="s" />
-      </el-select>
-      <span style="color:#909399">共 {{ total }} 个视频</span>
+  <div class="videos-workspace">
+    <div class="surface library-filters">
+      <label class="toolbar-field"><span class="field-label">文件名搜索</span><el-input v-model="q" placeholder="搜索视频文件名…" aria-label="按文件名搜索" clearable @input="queueSearch"><template #prefix><AppIcon name="analyze" /></template></el-input></label>
+      <label class="toolbar-field"><span class="field-label">库 / 目录</span><el-select v-model="library" clearable filterable allow-create default-first-option placeholder="选择库或输入目录筛选" aria-label="库或目录筛选" @change="applyFilter"><el-option v-for="d in libraryOptions" :key="d" :label="baseName(d)" :value="d" /></el-select></label>
+      <label class="toolbar-field"><span class="field-label">处理状态</span><el-select v-model="status" clearable placeholder="全部状态" aria-label="处理状态" @change="applyFilter"><el-option v-for="s in ['done', 'pending', 'processing', 'failed', 'missing']" :key="s" :label="s" :value="s" /></el-select></label>
+      <div class="library-total"><AppIcon name="videos" /><div><span>视频总数</span><strong>{{ total.toLocaleString() }}</strong></div></div>
     </div>
 
     <!-- 桌面：表格 -->
-    <el-table v-if="!ui.isMobile" :data="items" v-loading="loading" @row-click="open"
+    <el-table v-if="!ui.isMobile" :data="items" v-loading="loading" @row-click="open" @sort-change="sortChanged"
+              :default-sort="{ prop: 'final_score', order: 'descending' }"
               style="cursor:pointer" size="large">
-      <el-table-column label="视频" prop="filename" min-width="220" sortable>
+      <el-table-column label="视频" prop="filename" min-width="220" sortable="custom">
         <template #default="{ row }">
           <el-tooltip :content="row.path" placement="top" :show-after="300">
-            <span>{{ row.filename }}</span>
+            <div class="library-filename"><span class="file-type-icon"><AppIcon name="videos" /></span><span>{{ row.filename }}</span></div>
           </el-tooltip>
         </template>
       </el-table-column>
-      <el-table-column label="综合分" prop="final_score" width="110" sortable>
+      <el-table-column label="综合分" prop="final_score" width="110" sortable="custom">
         <template #default="{ row }">
           <el-tag v-if="row.final_score != null" :type="scoreType(row.final_score)"
                   effect="dark">{{ row.final_score }}</el-tag>
           <span v-else style="color:#c0c4cc">未处理</span>
         </template>
       </el-table-column>
-      <el-table-column label="基础分" prop="base_final" width="100" sortable />
-      <el-table-column label="个性化分" prop="personalized_final" width="110" sortable />
+      <el-table-column label="基础分" prop="base_final" width="100" sortable="custom" />
+      <el-table-column label="个性化分" prop="personalized_final" width="110" sortable="custom" />
+      <el-table-column label="分数来源" prop="score_source" width="150" show-overflow-tooltip />
       <el-table-column label="面容数" prop="identity_count" width="90" />
       <el-table-column label="状态" prop="status" width="100">
         <template #default="{ row }">
@@ -53,7 +48,7 @@
       </el-table-column>
       <el-table-column label="面容评分" width="180" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" @click.stop="openFaces(row)">面容/整体评分</el-button>
+          <el-button size="small" @click.stop="openFaces(row)">面容评分</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -63,13 +58,14 @@
       <el-empty v-if="!items.length && !loading" description="没有视频" :image-size="60" />
       <el-card v-for="row in items" :key="row.id" shadow="hover" class="video-card"
                @click="open(row)">
-        <div class="video-card-title">{{ row.filename }}</div>
+        <div class="video-card-title"><AppIcon name="videos" />{{ row.filename }}</div>
         <div class="video-card-tags">
           <el-tag v-if="row.final_score != null" :type="scoreType(row.final_score)" effect="dark">
             综合 {{ row.final_score }}
           </el-tag>
           <el-tag v-if="row.base_final != null" type="info" effect="plain">基础 {{ row.base_final }}</el-tag>
           <el-tag v-if="row.personalized_final != null" type="warning" effect="plain">个性 {{ row.personalized_final }}</el-tag>
+          <el-tag v-if="row.score_source" type="info" effect="plain">来源 {{ row.score_source }}</el-tag>
           <el-tag :type="row.status === 'done' ? 'success' : row.status === 'failed' ? 'danger' : 'info'" effect="plain">
             {{ row.status }}
           </el-tag>
@@ -79,7 +75,7 @@
           <el-tag v-else-if="row.stream_mode === 'transcode'" type="warning" effect="plain">转码</el-tag>
         </div>
         <div class="video-card-actions" @click.stop>
-          <el-button size="small" @click="openFaces(row)">面容/整体评分</el-button>
+          <el-button size="small" @click="openFaces(row)">面容评分</el-button>
         </div>
       </el-card>
     </div>
@@ -147,6 +143,15 @@ async function loadLibraries() {
   } catch { /* 忽略 */ }
 }
 
+const sortField = ref('final_score')
+const sortOrder = ref('desc')
+function sortChanged({ prop, order }) {
+  sortField.value = order ? prop : 'final_score'
+  sortOrder.value = order === 'ascending' ? 'asc' : 'desc'
+  page.value = 1
+  load()
+}
+
 async function load() {
   const seq = ++requestSeq
   loading.value = true
@@ -154,7 +159,7 @@ async function load() {
     const r = await api.get('/videos', {
       params: { page: page.value, page_size: pageSize.value, q: q.value || undefined,
                 library: library.value || undefined,
-                status: status.value || undefined, sort: 'final_score', order: 'desc' }
+                status: status.value || undefined, sort: sortField.value, order: sortOrder.value }
     })
     if (seq !== requestSeq) return
     items.value = r.data.items
@@ -190,6 +195,10 @@ function applyFilter() {
 }
 
 function open(row) {
+  if (row.status === 'missing' || row.stream_mode === 'missing') {
+    ElMessage.warning('源文件不存在：该视频是历史开发种子/已移除文件，不能播放')
+    return
+  }
   if (row.stream_mode === 'unsupported') {
     ElMessage.warning('该视频编码/格式不支持在线播放（容器探测失败或转码已关闭）')
     return

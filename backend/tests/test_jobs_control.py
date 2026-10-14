@@ -131,6 +131,10 @@ def test_process_interrupt_resets_video_and_stops_chain(db, tmp_path, monkeypatc
     params = {"video_ids": ids[:2], "chain": True}
     job = _running_job(db, params)
 
+    class _Engine:
+        clip_ready = False
+    monkeypatch.setattr(pipeline, "get_face_engine", lambda: _Engine())
+
     def fake_process(session, engine, video, job=None, set_detail=None, **_kwargs):
         video.status = "processing"
         session.commit()
@@ -190,7 +194,9 @@ def test_pool_mapping_and_job_detail_pool(db):
     assert jobsvc.POOLS == {"scan": "batch", "process": "batch",
                             "train": "interactive", "analyze": "interactive",
                             "activate": "interactive",
-                            "deactivate": "interactive"}
+                            "deactivate": "interactive",
+                            "shadow_extract": "batch", "shadow_score": "batch",
+                            "feature_cache": "interactive"}
     job = jobsvc.submit_job(db, "analyze")
     assert jobsvc.job_detail(job)["pool"] == "interactive"
 

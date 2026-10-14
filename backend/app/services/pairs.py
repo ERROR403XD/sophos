@@ -26,7 +26,13 @@ import numpy as np
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.db.models import Face, FaceIdentity, FaceScore, PairComparison
+from app.db.models import (
+    BlindAnnotationPair,
+    Face,
+    FaceIdentity,
+    FaceScore,
+    PairComparison,
+)
 
 DEFAULT_BAND = 10.0
 DEFAULT_JITTER = 5.0  # diverse 同层内分数抖动上限（分），提供少量随机性
@@ -228,6 +234,72 @@ def _uncompared_global_pair(session: Session, ids: list[int]) -> tuple[int, int]
     return None
 
 
+def _isolated_identity_rows(session: Session, sample_size: int) -> dict[int, dict]:
+    """返回从未出现在盲标注中的身份，作为 E2-E4 隔离训练候选。"""
+    used_in_blind = (
+        select(BlindAnnotationPair.low_identity_id)
+        .union(select(BlindAnnotationPair.high_identity_id))
+        .subquery()
+    )
+    rows = session.execute(
+        select(FaceIdentity.id, FaceIdentity.video_id,
+               FaceScore.base_score, FaceScore.personalized_score)
+        .outerjoin(FaceScore, FaceScore.identity_id == FaceIdentity.id)
+        .where(~FaceIdentity.id.in_(select(used_in_blind)))
+        .limit(max(2, sample_size))
+    ).all()
+    return {
+        row.id: {
+            "id": row.id,
+            "video_id": row.video_id,
+            "score": row.personalized_score
+                     if row.personalized_score is not None else row.base_score,
+        }
+        for row in rows
+    }
+
+
+def _training_pair_tier(score_a: float | None, score_b: float | None) -> int:
+    if score_a is None or score_b is None:
+        return 5
+    bands = sorted(("high" if score >= 70 else "mid" if score >= 40 else "low")
+                   for score in (score_a, score_b))
+    priority = {
+        ("high", "high"): 0,
+        ("mid", "mid"): 1,
+        ("low", "low"): 2,
+        ("high", "mid"): 3,
+        ("high", "low"): 4,
+        ("low", "mid"): 5,
+    }
+    return priority.get((bands[0], bands[1]), 5)
+
+
+def _pick_isolated_training(session: Session) -> tuple[int, int] | None:
+    from app.config import settings
+
+    rows = _isolated_identity_rows(session, max(50, settings.pair_sample_size))
+    ids = list(rows)
+    if len(ids) < 2:
+        return None
+    compared = _compared_pairs_within(session, ids)
+    candidates: list[tuple[float, int, int, int]] = []
+    for index_a, id_a in enumerate(ids):
+        for id_b in ids[index_a + 1:]:
+            if frozenset((id_a, id_b)) in compared:
+                continue
+            score_a, score_b = rows[id_a]["score"], rows[id_b]["score"]
+            diff = (abs(score_a - score_b)
+                    if score_a is not None and score_b is not None else 100.0)
+            candidates.append((diff + random.random() * DEFAULT_JITTER,
+                               _training_pair_tier(score_a, score_b), id_a, id_b))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[1], item[0]))
+    _, _, id_a, id_b = candidates[0]
+    return id_a, id_b
+
+
 def _pair_triu_index(n: int, i: int, j: int) -> int:
     """triu_indices 行主序下 (i, j)（i<j）的一维下标。"""
     return n * i - i * (i + 1) // 2 + (j - i - 1)
@@ -340,6 +412,8 @@ def pick_pair(session: Session, strategy: str = "similar",
 
     if strategy == "diverse":
         return _pick_diverse(session, max_tries)
+    if strategy == "isolated_training":
+        return _pick_isolated_training(session)
 
     rows = _light_rows(session, max(50, settings.pair_sample_size))
     ids = list(rows)

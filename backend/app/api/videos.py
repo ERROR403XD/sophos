@@ -16,13 +16,14 @@ fMP4 管道流 200+chunked 起播即败）改走 HLS：playlist/segment 由文�
 """
 import asyncio
 import logging
+import os
 import re
 import threading
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -38,6 +39,7 @@ log = logging.getLogger("sophos.videos")
 _SORTABLE = {
     "final_score": VideoScore.final_score,
     "base_final": VideoScore.base_final,
+    "personalized_final": VideoScore.personalized_final,
     "updated_at": Video.updated_at,
     "filename": Video.filename,
     "size_bytes": Video.size_bytes,
@@ -55,11 +57,16 @@ def _score_payload(score: VideoScore | None) -> dict:
         "final_score": score.final_score if score else None,
         "base_final": score.base_final if score else None,
         "personalized_final": score.personalized_final if score else None,
+        "score_source": score.score_model_version if score else None,
         "score_updated_at": score.updated_at if score else None,
     }
 
 
 def _item(video: Video, score: VideoScore | None) -> dict:
+    stream_mode = ("missing" if video.status == "missing"
+                   else streamer.decide_mode(
+                       video.path, video.vcodec, video.acodec,
+                       settings.transcode_enabled, container=video.container))
     return {
         "id": video.id,
         "path": video.path,
@@ -70,9 +77,7 @@ def _item(video: Video, score: VideoScore | None) -> dict:
         "status": video.status,
         "identity_count": video.identity_count,
         "container": video.container,  # R9：实测容器（扩展名可能骗人）
-        "stream_mode": streamer.decide_mode(
-            video.path, video.vcodec, video.acodec, settings.transcode_enabled,
-            container=video.container),
+        "stream_mode": stream_mode,
         # R4(ADR-020)：stream URL 由后端统一下发（前端不自行拼接）
         "stream_url": f"/api/videos/{video.id}/stream",
         "metadata_url": f"/api/videos/{video.id}/metadata",
@@ -88,7 +93,7 @@ def list_videos(page: int = 1, page_size: int = 50, q: str | None = None,
                 status: str | None = None, library: str | None = None,
                 sort: str = "final_score", order: str = "desc",
                 db: Session = Depends(get_db)) -> dict:
-    """R1(P5)：library = 工作目录（dir_path）精确匹配，与 q/status 叠加。"""
+    """按库目录过滤；完整路径精确匹配，输入目录片段则匹配自身及子目录。"""
     page = max(1, page)
     page_size = min(max(1, page_size), 200)
     filters = []
@@ -97,7 +102,13 @@ def list_videos(page: int = 1, page_size: int = 50, q: str | None = None,
     if status:
         filters.append(Video.status == status)
     if library:
-        filters.append(Video.dir_path == library)
+        normalized = library.replace("\\", "/").rstrip("/")
+        prefix = "" if normalized.endswith(":") else normalized + "/"
+        library_filter = or_(
+            Video.dir_path == normalized,
+            Video.dir_path.startswith(prefix),
+        )
+        filters.append(library_filter)
 
     count_stmt = select(func.count()).select_from(Video)
     for f in filters:
@@ -130,8 +141,12 @@ def list_libraries(db: Session = Depends(get_db)) -> dict:
 
     前端与 GET /api/workdirs 的当前库取并集展示。
     """
-    rows = db.execute(select(Video.dir_path).distinct().order_by(Video.dir_path)).all()
-    return {"libraries": [r[0] for r in rows]}
+    rows = [row[0].replace("\\", "/").rstrip("/") for row in db.execute(
+        select(Video.dir_path).distinct().order_by(Video.dir_path)).all()]
+    libraries = [path for index, path in enumerate(rows)
+                 if not any(path.startswith(other + "/")
+                            for other in rows[:index])]
+    return {"libraries": libraries}
 
 
 @router.get("/{video_id}/metadata")

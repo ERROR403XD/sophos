@@ -5,9 +5,8 @@
 校验；默认值取自 config.settings（.env 仍是最初来源），WebUI 设置卡片
 通过 /api/settings 覆盖，改动立即对**后续任务**生效（无需重启进程）。
 
-R6.3：新增自动化与训练键——
-- auto_train_every：自动训练触发的新增评分/对比条数（0 = 关闭），
-  faces.py 的 _maybe_autotrain 改读此运行时值（原为 .env 只读）；
+S2.0 safety：评分/对比不再自动触发训练；训练必须从训练页显式提交，
+激活必须引用独立评估 run。
 - auto_scan_enabled / auto_scan_time：**每天固定时刻**（HH:mm 本地时间）
   自动扫描（R6.3b 按用户反馈由间隔制改为每日定时，services/automation）；
 - auto_process_enabled：自动处理面容（扫描出 pending 视频后自动起处理链）。
@@ -33,11 +32,14 @@ SPECS: dict[str, tuple[type, int | None, int | None, str]] = {
     "process_batch_size": (int, 1, 50, "process_batch_size"),
     "max_faces_per_person": (int, 0, 500, "max_faces_per_person"),
     # ---- R6.3：自动化 ----
-    "auto_train_every": (int, 0, 100000, "auto_train_every"),
     "auto_scan_enabled": (bool, None, None, "auto_scan_enabled"),
     "auto_scan_time": (str, None, None, "auto_scan_time"),
+    "prefer_isolated_training_pairs": (bool, None, None,
+                                       "prefer_isolated_training_pairs"),
     "auto_process_enabled": (bool, None, None, "auto_process_enabled"),
     "gender_selection": (str, None, None, "gender_selection"),
+    "db_auto_vacuum_enabled": (bool, None, None, "db_auto_vacuum_enabled"),
+    "db_free_threshold_mb": (int, 1, 10240, "db_free_threshold_mb"),
 }
 
 

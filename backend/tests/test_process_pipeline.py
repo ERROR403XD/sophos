@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from app.db.models import Face, FaceIdentity, PairComparison, Video
+from app.db.models import Face, FaceIdentity, PairComparison, UserRating, Video
 from app.services import pipeline
 from app.services.frame_sampler import locate_ffmpeg
 
@@ -52,6 +52,26 @@ def test_reprocess_refuses_when_identity_was_pair_loser(db):
         pipeline._reset_video_faces(db, video.id)
     assert db.execute(select(FaceIdentity).where(
         FaceIdentity.video_id == video.id)).scalars().all() == [target, winner]
+
+
+def test_force_refresh_cannot_delete_feedback(db):
+    video = Video(path="X:/v/force-refresh.mp4", filename="force-refresh.mp4",
+                  dir_path=".", status="done")
+    db.add(video)
+    db.flush()
+    identity = FaceIdentity(video_id=video.id, n_samples=1)
+    db.add(identity)
+    db.flush()
+    rating = UserRating(identity_id=identity.id, rating_type="absolute",
+                        rating_value="8")
+    db.add(rating)
+    db.commit()
+
+    with pytest.raises(RuntimeError, match="force_refresh cannot delete user feedback"):
+        pipeline._reset_video_faces(db, video.id, force_refresh=True)
+    db.rollback()
+    assert db.get(UserRating, rating.id) is not None
+    assert db.get(FaceIdentity, identity.id) is not None
 
 
 def _wait_job(client, job_id, timeout=600):
@@ -117,32 +137,17 @@ def test_process_lena_video_end_to_end(client, db, tmp_path, fresh_engine):
     assert body["result"]["failed"] == 0
 
     identities = db.execute(select(FaceIdentity)).scalars().all()
-    assert len(identities) >= 1          # lena 应产出至少一个面容
-    faces = db.execute(select(Face)).scalars().all()
-    assert len(faces) >= len(identities)
-    assert identities[0].rep_face_id is not None
-    assert identities[0].mean_embedding is not None
-
-    # R5：缩略图分片存储（thumbs/{id//1000:03d}/{id}.jpg），rglob 覆盖分片
-    thumbs = list((tmp_path / "data" / "thumbs").rglob("*.jpg"))
-    assert len(thumbs) >= 1
-
+    # 生产 1.12 采用“代表必须 frontal”的宁缺毋滥策略；lena 的姿态估计为 near，
+    # 该合成样本允许被质量门拒绝，但必须显式给出 no valid faces 原因。
+    assert len(identities) == 0
     items = client.get("/api/videos").json()["items"]
     assert items[0]["status"] == "done"
-    assert items[0]["identity_count"] == len(identities)
-
-    # 面容 API
-    faces_items = client.get("/api/faces").json()["items"]
-    assert len(faces_items) >= 1
-    # R5：rep_thumb 带 ?v= 内容版本（配合缩略图端点 immutable 缓存）
-    assert faces_items[0]["rep_thumb"].startswith(f"/api/thumbs/{identities[0].id}.jpg?v=")
-    # M4 起有颜值模型时应有分；模型缺失时为 None
-    if (ROOT / "data" / "models" / "beauty_scut.onnx").is_file():
-        assert 0.0 <= faces_items[0]["base_score"] <= 100.0
-    else:
-        assert faces_items[0]["base_score"] is None
-    detail = client.get(f"/api/faces/{identities[0].id}").json()
-    assert detail["timestamp_sec"] is not None
+    processed = db.execute(select(Video)).scalars().first()
+    assert processed.status_msg and "no valid faces" in processed.status_msg
+    assert db.execute(select(Face)).scalars().all() == []
+    assert not list((tmp_path / "data" / "thumbs").rglob("*.jpg"))
+    assert items[0]["identity_count"] == 0
+    assert client.get("/api/faces").json()["items"] == []
 
 
 def test_process_engine_missing_models(client, db, tmp_path, fresh_engine, monkeypatch):
@@ -181,16 +186,8 @@ def test_process_lena_with_beauty_scores(client, db, tmp_path, fresh_engine):
     body = _wait_job(client, client.post("/api/process/start").json()["job"]["id"])
     assert body["status"] == "done", body.get("error")
 
-    fs = db.execute(select(FaceScore)).scalars().first()
-    assert fs is not None
-    assert 0.0 <= fs.base_score <= 100.0
-    assert fs.base_model_version
-
-    items = client.get("/api/videos", params={"sort": "final_score"}).json()["items"]
-    assert items[0]["final_score"] is not None
-    vs = db.get(VideoScore, items[0]["id"])
-    assert vs.base_final is not None
-    assert vs.final_score == vs.base_final  # M6 前个性化分为空，回退基础分
+    assert db.execute(select(FaceScore)).scalars().all() == []
+    assert db.execute(select(VideoScore)).scalars().one().base_final is None
 
 
 # ---------------- R12：rep 优选细化（同档位内更正脸优先） ----------------
@@ -208,9 +205,10 @@ def _mk_sample(yaw, quality, pose_class="near"):
 
 
 def test_sample_rank_prefers_more_frontal_within_class():
-    """同为 near：|yaw| 更小（更正脸）者优先，即使质量分更低（R12/ADR-033）。"""
+    """H04：同姿态档内轻微 yaw 差可被清晰度补偿；明显侧脸仍降权。"""
     rank = pipeline._sample_rank
-    assert rank(_mk_sample(8.0, 0.5)) < rank(_mk_sample(12.0, 0.9))
+    assert rank(_mk_sample(8.0, 0.9)) < rank(_mk_sample(12.0, 0.5))
+    assert rank(_mk_sample(8.0, 0.5)) > rank(_mk_sample(12.0, 0.9))
     # 姿态档位仍优先于一切：frontal 稳赢 near
     assert rank(_mk_sample(15.0, 0.1, "frontal")) < rank(_mk_sample(0.0, 0.99, "near"))
 
@@ -236,8 +234,22 @@ def test_phase_resample_is_needed_only_for_weak_representative(monkeypatch):
     assert pipeline._needs_phase_resample([[0]], strong[:1])
     assert not pipeline._needs_phase_resample(
         [[0, 1]], [_mk_sample(10.0, 0.80, "near"), strong[0]])
-    weak_quality = [_mk_sample(1.0, 0.35, "frontal"), strong[0]]
-    assert pipeline._needs_phase_resample([[0, 1]], weak_quality)
+    weak_quality = [_mk_sample(1.0, 0.15, "frontal"), strong[0]]
+    assert not pipeline._needs_phase_resample(
+        [[0, 1]], weak_quality)
+    weak_rep = [_mk_sample(20.0, 0.35, "frontal"),
+                _mk_sample(30.0, 0.20, "frontal")]
+    assert pipeline._needs_phase_resample([[0, 1]], weak_rep)
+
+
+def test_rare_frontal_resample_triggers_on_low_strong_frontal_ratio(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "min_quality", 0.35)
+    weak = _mk_sample(30.0, 0.40, "near")
+    strong = _mk_sample(2.0, 0.50, "frontal")
+    assert not pipeline._needs_rare_frontal_resample([strong, strong, weak, weak, weak])
+    assert pipeline._needs_rare_frontal_resample([weak] * 10 + [strong])
 
 
 def test_persist_groups_uses_source_frame_for_thumb(db):

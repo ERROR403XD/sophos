@@ -28,6 +28,7 @@ import cv2
 import numpy as np
 
 from app.config import settings
+from app.db.models import AnalysisFace
 from app.services import frame_sampler, runtime_settings
 from app.services.clustering import cap_groups, cluster_embeddings, merge_groups
 from app.services.face_engine import portrait_crop
@@ -44,6 +45,17 @@ TOKEN_RE = re.compile(r"[0-9a-f]{12}\Z")
 
 def analyze_root() -> Path:
     return Path(settings.data_dir) / ANALYZE_DIR_NAME
+
+
+def save_analysis_faces(session, token: str, faces: list[dict],
+                        embeddings: list[bytes]) -> None:
+    session.query(AnalysisFace).filter(AnalysisFace.token == token).delete()
+    session.add_all(AnalysisFace(token=token, face_index=face["index"],
+                                 embedding=embedding,
+                                 base_score=face.get("score"),
+                                 rep_quality=face.get("quality"))
+                    for face, embedding in zip(faces, embeddings, strict=True))
+    session.commit()
 
 
 def inbox_root() -> Path:
@@ -127,6 +139,7 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
                     "n_faces": 0, "final_score": None, "max_score": None,
                     "faces": [], "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                                              time.gmtime())}
+    group_embeddings: list[bytes] = []
     try:
         frames = frame_sampler.sample_frames(
             path, frames_dir, interval_sec=interval, ffmpeg_exe=settings.ffmpeg_exe)
@@ -168,7 +181,10 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
 
         if samples:
             embs = np.stack([s.embedding for s in samples])
-            groups = cluster_embeddings(embs, threshold=settings.cluster_threshold)
+            groups = cluster_embeddings(
+                embs, threshold=settings.cluster_threshold,
+                sample_timestamps=[s.timestamp_sec for s in samples],
+                cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
             groups, _rejected = _gender_filter_detailed(groups, samples)
             groups = merge_groups(
                 embs, groups, threshold=settings.merge_threshold,
@@ -218,6 +234,9 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
                     "n_samples": len(group),
                     "thumb": f"/api/analyze/{token}/{thumb_name}" if ok else None,
                 })
+                group_embeddings.append(np.mean(
+                    [samples[k].embedding for k in group],
+                    axis=0).astype(np.float32).tobytes())
 
         scored = sorted((f for f in result["faces"] if f["score"] is not None),
                         key=lambda f: f["score"], reverse=True)
@@ -227,6 +246,7 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
             result["final_score"] = round(sum(f["score"] for f in top) / len(top), 2)
             result["max_score"] = scored[0]["score"]
         result["n_faces"] = len(result["faces"])
+        save_analysis_faces(session, token, result["faces"], group_embeddings)
     finally:
         frame_sampler.cleanup_frames(frames_dir)
 
@@ -275,6 +295,7 @@ def analyze_image(session, job, token: str, path: str | Path, filename: str) -> 
                     "n_faces": 0, "final_score": None, "max_score": None,
                     "faces": [], "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                                              time.gmtime())}
+    group_embeddings: list[bytes] = []
     img = _decode_image(Path(path))
     if img is None:
         raise ValueError(f"cannot decode image: {Path(path).name}")
@@ -303,7 +324,10 @@ def analyze_image(session, job, token: str, path: str | Path, filename: str) -> 
 
     if samples:
         embs = np.stack([s.embedding for s in samples])
-        groups = cluster_embeddings(embs, threshold=settings.cluster_threshold)
+        groups = cluster_embeddings(
+            embs, threshold=settings.cluster_threshold,
+            sample_timestamps=[s.timestamp_sec for s in samples],
+            cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
         groups, _rejected = _gender_filter_detailed(groups, samples)
 
         for gi, group in enumerate(groups):
@@ -330,6 +354,8 @@ def analyze_image(session, job, token: str, path: str | Path, filename: str) -> 
                 "n_samples": len(group),
                 "thumb": f"/api/analyze/{token}/{thumb_name}" if ok else None,
             })
+            group_embeddings.append(np.mean([samples[k].embedding for k in group],
+                                            axis=0).astype(np.float32).tobytes())
 
     scored = sorted((f for f in result["faces"] if f["score"] is not None),
                     key=lambda f: f["score"], reverse=True)
@@ -339,6 +365,7 @@ def analyze_image(session, job, token: str, path: str | Path, filename: str) -> 
         result["final_score"] = round(sum(f["score"] for f in top) / len(top), 2)
         result["max_score"] = scored[0]["score"]
     result["n_faces"] = len(result["faces"])
+    save_analysis_faces(session, token, result["faces"], group_embeddings)
 
     (out_dir / "result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")

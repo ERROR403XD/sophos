@@ -18,14 +18,19 @@ from __future__ import annotations
 import shutil
 import uuid
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, field_validator
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.db.models import AnalysisFace, UserRating
 from app.db.session import get_db
 from app.services import analyzer
+from app.services import feedback_events
 from app.services.jobs import job_detail, submit_job
 
 router = APIRouter(prefix="/analyze", tags=["analyze"])
@@ -66,7 +71,7 @@ def _analysis_dir(token: str) -> Path | None:
 
 @router.post("/upload")
 async def upload_video(file: UploadFile) -> dict:
-    """上传外部视频/图片到投放目录（流式写盘，大文件友好）；返回存储文件名。"""
+    """上传外部视频/图片到投放目录（直接移动 multipart 临时文件）。"""
     if not file.filename:
         raise HTTPException(status_code=400, detail={
             "code": "NO_FILENAME", "message": "upload requires a filename"})
@@ -86,9 +91,22 @@ async def upload_video(file: UploadFile) -> dict:
     inbox.mkdir(parents=True, exist_ok=True)
     stored = f"{uuid.uuid4().hex[:8]}_{analyzer.safe_inbox_name(original)}"
     dest = inbox / stored
+    temp_path = (getattr(file.file, "_file_path", None)
+                 if isinstance(file.file, SpooledTemporaryFile) else None)
     limit = settings.analyze_max_upload_bytes  # 0 = 不限制（R11 默认）
     size = 0
     try:
+        if temp_path is not None:
+            source = Path(temp_path)
+            size = source.stat().st_size
+            if limit and size > limit:
+                raise HTTPException(status_code=413, detail={
+                    "code": "UPLOAD_TOO_LARGE",
+                    "message": (f"upload exceeds the configured size limit "
+                                f"({limit / 1024 / 1024:.0f} MiB); raise or clear "
+                                f"SOPHOS_ANALYZE_MAX_UPLOAD_BYTES (0 = unlimited)")})
+            source.replace(dest)
+            return {"filename": stored, "original": original, "size_bytes": size}
         with dest.open("xb") as f:
             while chunk := await file.read(1024 * 1024):
                 size += len(chunk)
@@ -160,6 +178,59 @@ def get_result(token: str) -> dict:
             "code": "ANALYSIS_NOT_FOUND",
             "message": "analysis not found or still running (check jobs)"})
     return result
+
+
+class AnalysisRatingIn(BaseModel):
+    type: str
+    value: str | int
+
+    @field_validator("type")
+    @classmethod
+    def _type(cls, value: str) -> str:
+        if value not in ("score", "thumbs"):
+            raise ValueError("type must be score|thumbs")
+        return value
+
+
+@router.post("/{token}/face_{idx}/rating")
+def rate_analysis_face(token: str, idx: int, body: AnalysisRatingIn,
+                       db: Session = Depends(get_db)) -> dict:
+    """手动评分外部分析面容，并作为个性化训练的绝对标签。"""
+    if analyzer.TOKEN_RE.fullmatch(token) is None:
+        raise HTTPException(status_code=400, detail={
+            "code": "INVALID_TOKEN", "message": "invalid analysis token"})
+    face = db.execute(
+        select(AnalysisFace)
+        .where(AnalysisFace.token == token, AnalysisFace.face_index == idx)
+    ).scalar_one_or_none()
+    if face is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "ANALYSIS_FACE_NOT_FOUND",
+            "message": f"analysis face {token}/{idx} not found"})
+    if body.type == "score":
+        try:
+            score = int(body.value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail={  # noqa: B904
+                "code": "INVALID_RATING", "message": "score value must be 1-10"})
+        if not 1 <= score <= 10:
+            raise HTTPException(status_code=400, detail={
+                "code": "INVALID_RATING", "message": "score value must be 1-10"})
+        value = str(score)
+    else:
+        if body.value not in ("up", "down"):
+            raise HTTPException(status_code=400, detail={
+                "code": "INVALID_RATING",
+                "message": "thumbs value must be up|down"})
+        value = str(body.value)
+    rating = UserRating(identity_id=-face.id, rating_type=body.type,
+                        rating_value=value)
+    db.add(rating)
+    db.flush()
+    feedback_events.record_rating(db, rating, analysis_face=face)
+    db.commit()
+    return {"ok": True, "analysis_token": token, "face_index": idx,
+            "my_rating": value}
 
 
 @router.get("/{token}/face_{idx}.jpg")

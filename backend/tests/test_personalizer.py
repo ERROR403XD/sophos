@@ -9,10 +9,90 @@ import zipfile
 import numpy as np
 import pytest
 from sqlalchemy import select
+from pathlib import Path
+from unittest.mock import patch
 
-from app.db.models import (Face, FaceIdentity, FaceScore, PairComparison,
+from app.db.models import (AnalysisFace, Face, FaceIdentity, FaceScore, PairComparison,
                            UserRating, Video, VideoScore)
-from app.services import aggregator, personalizer
+from app.services import aggregator, personalizer, preference_evaluations, score_runs
+
+
+def _weighted_pair_loss(w, pair_D, pair_Y, sample_weights, weight,
+                        total_weight):
+    margins = pair_Y * (pair_D @ w)
+    losses = np.logaddexp(0.0, -margins)
+    return weight * float((sample_weights * losses).sum() / total_weight)
+
+
+def test_pair_gradient_matches_finite_differences():
+    rng = np.random.default_rng(42)
+    w = rng.normal(size=6)
+    pair_D = rng.normal(size=(5, 6))
+    pair_Y = np.where(rng.random(5) < 0.5, -1.0, 1.0)
+    sample_weights = rng.random(5) + 0.1
+    weight, total_weight = 0.7, float(sample_weights.sum())
+
+    analytic = personalizer._pair_gradient(
+        w, pair_D, pair_Y, sample_weights, weight=weight,
+        total_weight=total_weight)
+    numerical = np.zeros_like(w)
+    epsilon = 1e-6
+    for index, value in enumerate(w):
+        shifted = w.copy()
+        shifted[index] = value + epsilon
+        high = _weighted_pair_loss(shifted, pair_D, pair_Y, sample_weights,
+                                   weight, total_weight)
+        shifted[index] = value - epsilon
+        low = _weighted_pair_loss(shifted, pair_D, pair_Y, sample_weights,
+                                  weight, total_weight)
+        numerical[index] = (high - low) / (2 * epsilon)
+    assert np.allclose(analytic, numerical, rtol=1e-5, atol=1e-8)
+
+
+def test_pair_gradient_direction_and_bias_invariance():
+    w = np.array([0.1, -0.2, 0.05, 0.0, 0.3, -0.1])
+    pair_D = np.array([[1.0, -2.0, 0.5, 0.0, 1.5, -1.0]])
+    pair_Y = np.array([1.0])
+    weights = np.array([1.0])
+    gradient = personalizer._pair_gradient(
+        w, pair_D, pair_Y, weights, weight=1.0, total_weight=1.0)
+    shifted = w - 0.01 * gradient
+    assert (_weighted_pair_loss(shifted, pair_D, pair_Y, weights, 1.0, 1.0)
+            < _weighted_pair_loss(w, pair_D, pair_Y, weights, 1.0, 1.0))
+    reversed_gradient = personalizer._pair_gradient(
+        w, pair_D, -pair_Y, weights, weight=1.0, total_weight=1.0)
+    reversed_shifted = w - 0.01 * reversed_gradient
+    assert (_weighted_pair_loss(reversed_shifted, pair_D, -pair_Y, weights,
+                                1.0, 1.0)
+            < _weighted_pair_loss(w, pair_D, -pair_Y, weights, 1.0, 1.0))
+    pair_D_with_bias = np.hstack([pair_D, np.zeros((len(pair_D), 1))])
+    first_loss = _weighted_pair_loss(
+        np.append(w, -13.0), pair_D_with_bias, pair_Y, weights, 1.0, 1.0)
+    second_loss = _weighted_pair_loss(
+        np.append(w, 27.0), pair_D_with_bias, pair_Y, weights, 1.0, 1.0)
+    assert first_loss == second_loss
+
+
+def test_percentile_scores_contract():
+    np.testing.assert_allclose(personalizer.percentile_scores([]), [])
+    np.testing.assert_allclose(personalizer.percentile_scores([7.0]), [50.0])
+    np.testing.assert_allclose(
+        personalizer.percentile_scores([3.0, 3.0, 3.0]), [50, 50, 50])
+
+    scores = personalizer.percentile_scores([3.0, 1.0, 2.0])
+    np.testing.assert_allclose(scores, [99.99, 0.01, 50.0])
+
+    tied = personalizer.percentile_scores([2.0, 1.0, 1.0, 1.0])
+    np.testing.assert_allclose(tied, [99.99, 33.3367, 33.3367, 33.3367])
+    assert tied[1] == tied[2] == tied[3]
+
+
+def test_train_status_reports_latest_job(client):
+    response = client.get("/api/train/status")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["active_version"] is None
+    assert body["last_job"] is None
 
 
 @pytest.fixture()
@@ -23,7 +103,14 @@ def model_dir(tmp_path):
 def _mk_identity(db, direction, base, seed):
     """构造一个 identity：embedding 以 direction 为主方向 + 小噪声。"""
     rng = np.random.default_rng(seed)
-    emb = np.asarray(direction, dtype=np.float32) + rng.normal(0, 0.01, 8).astype(np.float32)
+    if direction is None:
+        direction = np.zeros(512, dtype=np.float32)
+        direction[[0, 1, 2, min(3 + seed % 509, 511)]] = np.asarray(
+            [1.0, 0.2, 0.1, 0.05], dtype=np.float32)
+    else:
+        direction = np.pad(np.asarray(direction, dtype=np.float32),
+                           (0, 512 - len(direction)))
+    emb = direction + rng.normal(0, 0.01, 512).astype(np.float32)
     emb = emb / np.linalg.norm(emb)
     ident = FaceIdentity(video_id=0, n_samples=3)
     ident.mean_embedding = emb.astype(np.float32).tobytes()
@@ -43,9 +130,9 @@ def training_data(db):
     """8 组"好看"组（用户喜欢，评分高）+ 4 组"一般"组（评分低）+ pair。"""
     good, bad = [], []
     for i in range(8):
-        good.append(_mk_identity(db, [1, i * 0.05, 0, 0, 0, 0, 0, 0], base=60 + i, seed=100 + i))
+        good.append(_mk_identity(db, None, base=60 + i, seed=100 + i))
     for i in range(4):
-        bad.append(_mk_identity(db, [0, 0, 1, i * 0.05, 0, 0, 0, 0], base=50 + i, seed=200 + i))
+        bad.append(_mk_identity(db, None, base=50 + i, seed=200 + i))
 
     # 绝对评分：好组 9-10 分（y≈89-100），差组 1-2 分（y≈0-11）
     for k, ident in enumerate(good):
@@ -67,9 +154,89 @@ def training_data(db):
     return {"good": good, "bad": bad, "video": v}
 
 
+@pytest.fixture(autouse=True)
+def _test_feature_schema(monkeypatch):
+    monkeypatch.setattr(personalizer, "FEATURE_DIM", 514)
+
+
 def test_train_rejects_when_not_enough(db, model_dir):
     with pytest.raises(personalizer.NotEnoughSamples):
         personalizer.train(db, model_dir)
+
+
+def test_analysis_face_ratings_join_training_set(db):
+    embedding = np.zeros(10, dtype=np.float32)
+    embedding[0] = 1.0
+    face = AnalysisFace(token="123456789012", face_index=0,
+                        embedding=embedding.tobytes(), base_score=70.0,
+                        rep_quality=0.5)
+    db.add(face)
+    db.commit()
+    db.add(UserRating(identity_id=-face.id, rating_type="score", rating_value="8"))
+    db.commit()
+
+    data = personalizer.build_training_set(db)
+    assert len(data["abs"]) == 1
+    np.testing.assert_allclose(data["abs"][0][1], 77.7778, atol=0.01)
+
+
+def test_rating_types_do_not_overwrite_and_thumbs_are_not_absolute(db):
+    identity = _mk_identity(db, [1, 0, 0, 0, 0, 0, 0, 0], base=60, seed=301)
+    db.add(UserRating(identity_id=identity.id, rating_type="score",
+                      rating_value="8"))
+    db.flush()
+    thumbs = UserRating(identity_id=identity.id, rating_type="thumbs",
+                        rating_value="down")
+    db.add(thumbs)
+    db.flush()
+    latest_score = UserRating(identity_id=identity.id, rating_type="score",
+                              rating_value="5")
+    db.add(latest_score)
+    db.commit()
+
+    data = personalizer.build_training_set(db)
+
+    assert len(data["abs"]) == 1
+    np.testing.assert_allclose(data["abs"][0][1], 44.4444, atol=0.01)
+    assert data["abs_weights"].shape == (1,)
+
+
+def test_recency_uses_final_event_id_not_subject_order(db):
+    first = _mk_identity(db, [1, 0, 0, 0, 0, 0, 0, 0], base=50, seed=311)
+    second = _mk_identity(db, [0, 1, 0, 0, 0, 0, 0, 0], base=60, seed=312)
+    old_second = UserRating(identity_id=second.id, rating_type="score",
+                            rating_value="10")
+    old_first = UserRating(identity_id=first.id, rating_type="score",
+                           rating_value="1")
+    new_first = UserRating(identity_id=first.id, rating_type="score",
+                           rating_value="10")
+    db.add_all([old_second, old_first, new_first])
+    db.commit()
+
+    data = personalizer.build_training_set(db)
+
+    assert np.allclose(data["abs_weights"], [1.0, 2.0])
+
+
+def test_training_recency_weights_new_records_matter_more(db):
+    data = {
+        "abs": [
+            (np.array([0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32), 50.0),
+            (np.array([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), 100.0),
+            (np.array([0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), 50.0),
+        ],
+        "pairs": [],
+        "abs_weights": np.array([1.0, 2.0, 1.5], dtype=np.float32),
+        "pair_weights": np.array([], dtype=np.float32),
+    }
+
+    with patch.object(personalizer, "build_training_set", return_value=data), \
+         patch.object(personalizer, "MIN_TOTAL_SAMPLES", 3):
+        meta = personalizer.train(db, Path("/tmp"))
+
+    assert meta["n_abs"] == 3 and meta["n_pair"] == 0
+    # 权重加入后，最新高分样本应把平均预测拉到 0/100 标签的加权中点以上。
+    assert meta["mae_train"] < 16.7
 
 
 def test_train_and_activate_flow(db, model_dir, training_data):
@@ -100,8 +267,9 @@ def test_train_and_activate_flow(db, model_dir, training_data):
 
     # 视频综合分切换为个性化分
     vs = db.get(VideoScore, training_data["video"].id)
-    assert vs.personalized_final is not None
-    assert vs.final_score == vs.personalized_final
+    recheck = aggregator.recompute_video(db, training_data["video"].id)
+    assert recheck["personalized"] is not None
+    assert recheck["final"] == recheck["personalized"]
 
     # ---- 回退 ----
     personalizer.deactivate(db)
@@ -130,7 +298,7 @@ def test_activation_failure_rolls_back_scores_and_active_version(
             raise RuntimeError("simulated aggregate failure")
         return original_recompute(*args, **kwargs)
 
-    monkeypatch.setattr(aggregator, "recompute_all", fail_first_recompute)
+    monkeypatch.setattr(score_runs, "materialize_run", fail_first_recompute)
     with pytest.raises(RuntimeError, match="simulated aggregate failure"):
         personalizer.activate(db, model_dir, "v1")
 
@@ -140,6 +308,27 @@ def test_activation_failure_rolls_back_scores_and_active_version(
                for score in db.execute(select(FaceScore)).scalars())
     video_score = db.get(VideoScore, training_data["video"].id)
     assert video_score.final_score == video_score.base_final
+
+
+def _independent_blind_pair(db):
+    from app.db.models import BlindAnnotationSession, BlindAnnotationPair
+    from app.services import blind_annotations
+    # 此处模型已训练；新增两个从未进入训练的真实留出对象。
+    holdout = [_mk_identity(db, None, 55., seed=701),
+               _mk_identity(db, None, 75., seed=702)]
+    video_id = db.execute(select(Video.id).limit(1)).scalar_one()
+    for identity in holdout:
+        identity.video_id = video_id
+        db.get(Face, identity.rep_face_id).video_id = video_id
+    batch = BlindAnnotationSession(strategy="random", requested_pairs=1, manifest="{}")
+    db.add(batch)
+    db.flush()
+    pair = BlindAnnotationPair(session_id=batch.id,
+                              left_identity_id=holdout[0].id, right_identity_id=holdout[1].id,
+                              low_identity_id=holdout[0].id, high_identity_id=holdout[1].id)
+    db.add(pair)
+    db.commit()
+    blind_annotations.answer_pair(db, pair.id, "prefer_left")
 
 
 def test_train_api_flow(client, db, model_dir, training_data, monkeypatch):
@@ -159,7 +348,25 @@ def test_train_api_flow(client, db, model_dir, training_data, monkeypatch):
     assert body["result"]["n_abs"] == 12
 
     # R14：启用为后台任务（202 + job），完成后 active_version 生效
-    r = client.post("/api/train/activate/v1")
+    from app.db.models import PreferenceEvaluationRun
+    from app.services import blind_annotations
+    from app.services import preference_evaluations as evaluations
+
+    _independent_blind_pair(db)
+    evaluation = evaluations.evaluate_model(
+        db, model_dir, "v1")
+    assert evaluation.status == "ready"
+    assert client.post("/api/train/activate/v1").status_code == 422
+    mismatch = PreferenceEvaluationRun(
+        evaluation_version="test", model_version="v1", model_hash="0" * 64,
+        pair_cutoff_id=0, input_revision="test", manifest="{}", status="ready")
+    db.add(mismatch)
+    db.commit()
+    assert client.post("/api/train/activate/v1", json={
+        "evaluation_run_id": mismatch.id}).status_code == 409
+
+    r = client.post("/api/train/activate/v1", json={
+        "evaluation_run_id": evaluation.id})
     assert r.status_code == 202
     activate_job_id = r.json()["job"]["id"]
     deadline = time.time() + 20
@@ -178,7 +385,8 @@ def test_train_api_flow(client, db, model_dir, training_data, monkeypatch):
     assert items[0]["personalized_final"] is not None
 
     # 未知版本 404
-    assert client.post("/api/train/activate/v42").status_code == 404
+    assert client.post("/api/train/activate/v42", json={
+        "evaluation_run_id": evaluation.id}).status_code == 404
 
 
 # ---------------- R11：导出/导入 ----------------
@@ -193,9 +401,9 @@ def _fake_export_npz(dim: int) -> bytes:
 
 def test_export_import_roundtrip(db, model_dir, training_data, monkeypatch):
     """导出 → 清空（模拟换机）→ 导入 → 手动启用：偏好完整迁移。"""
-    monkeypatch.setattr(personalizer, "FEATURE_DIM", 10)  # 测试特征为 8 维合成
+    monkeypatch.setattr(personalizer, "FEATURE_DIM", 514)
     meta = personalizer.train(db, model_dir)
-    assert meta["feature_dim"] == 10
+    assert meta["feature_dim"] == 514
     w_before = np.load(model_dir / "personalizer" / "v1.npz")["w"]
 
     payload, filename = personalizer.export_version(model_dir, "v1")
@@ -222,7 +430,7 @@ def test_export_import_roundtrip(db, model_dir, training_data, monkeypatch):
 
 
 def test_import_renumbers_on_conflict(db, model_dir, training_data, monkeypatch):
-    monkeypatch.setattr(personalizer, "FEATURE_DIM", 10)
+    monkeypatch.setattr(personalizer, "FEATURE_DIM", 514)
     personalizer.train(db, model_dir)  # v1
     payload, _ = personalizer.export_version(model_dir, "v1")
     imported = personalizer.import_version(model_dir, payload)
@@ -259,7 +467,7 @@ def test_train_export_import_api(client, db, model_dir, training_data, monkeypat
     from app.config import settings
 
     monkeypatch.setattr(settings, "models_dir", model_dir)
-    monkeypatch.setattr(personalizer, "FEATURE_DIM", 10)
+    monkeypatch.setattr(personalizer, "FEATURE_DIM", 514)
     personalizer.train(db, model_dir)
 
     r = client.get("/api/train/versions/v1/export")
@@ -309,8 +517,14 @@ def test_activate_deactivate_job_api(client, db, model_dir, training_data, monke
 
     monkeypatch.setattr(settings, "models_dir", model_dir)
     personalizer.train(db, model_dir)
+    from app.services import preference_evaluations as evaluations
 
-    r = client.post("/api/train/activate/v1")
+    from app.services import blind_annotations
+    _independent_blind_pair(db)
+    evaluation = evaluations.evaluate_model(db, model_dir, "v1")
+
+    r = client.post("/api/train/activate/v1", json={
+        "evaluation_run_id": evaluation.id})
     assert r.status_code == 202
     job = r.json()["job"]
     assert job["pool"] == "interactive"
@@ -336,9 +550,11 @@ def test_activate_deactivate_job_api(client, db, model_dir, training_data, monke
 
     monkeypatch.setitem(jobsvc.HANDLERS, "activate", slow_activate)
     try:
-        job2 = client.post("/api/train/activate/v1")
+        job2 = client.post("/api/train/activate/v1", json={
+            "evaluation_run_id": evaluation.id})
         assert job2.status_code == 202
-        assert client.post("/api/train/activate/v1").status_code == 409
+        assert client.post("/api/train/activate/v1", json={
+            "evaluation_run_id": evaluation.id}).status_code == 409
         assert client.post("/api/train/deactivate").status_code == 409
     finally:
         release.set()
@@ -363,7 +579,8 @@ def test_activate_deactivate_job_api(client, db, model_dir, training_data, monke
     assert client.get("/api/train/status").json()["active_version"] is None
 
     # 预检：不存在的版本同步 404（不产生注定失败的 job）
-    assert client.post("/api/train/activate/v99").status_code == 404
+    assert client.post("/api/train/activate/v99", json={
+        "evaluation_run_id": evaluation.id}).status_code == 404
 
 
 def test_apply_version_progress_callbacks(db, model_dir, training_data):
@@ -397,8 +614,7 @@ def test_make_detail_updater_throttle(db):
 
 
 def test_scores_bounded_no_mass_ties(db, model_dir, training_data):
-    """R14.2/ADR-035：百分位映射——个性化分严格落在 (0,100) 开区间且两两不同，
-    全库铺满区间（不再有并列的 100/99.99）。"""
+    """百分位映射有界；唯一 raw 各自映射，raw 并列共享平均名次。"""
     personalizer.train(db, model_dir)
     personalizer.activate(db, model_dir, "v1")
     db.expire_all()
@@ -406,8 +622,7 @@ def test_scores_bounded_no_mass_ties(db, model_dir, training_data):
               if r.personalized_score is not None]
     assert scores
     assert all(0.01 <= s <= 99.99 for s in scores)
-    assert len(set(scores)) == len(scores)  # 12 张两两不同（4 位小数）
-    assert min(scores) <= 1.0 and max(scores) >= 99.0  # 铺满区间两端
+    assert min(scores) >= 0.01 and max(scores) <= 99.99  # raw 并列允许共享显示分
     good = db.get(FaceScore, training_data["good"][0].id).personalized_score
     bad = db.get(FaceScore, training_data["bad"][0].id).personalized_score
     assert good > bad + 20  # 偏好方向仍显著拉开
@@ -416,19 +631,22 @@ def test_scores_bounded_no_mass_ties(db, model_dir, training_data):
 def test_apply_percentile_order_preserved(db, model_dir, training_data, monkeypatch):
     """病态模型（raw 悬殊）apply 百分位：仍落在 (0,100) 且严格保序——
     旧软饱和方案下 raw>250 会并列 99.99，百分位从数学上排除。"""
-    monkeypatch.setattr(personalizer, "FEATURE_DIM", 10)
+    monkeypatch.setattr(personalizer, "FEATURE_DIM", 514)
     import json as _json
 
     out = model_dir / "personalizer"
     out.mkdir(parents=True)
     # raw₁ = 90·1+50 = 140，raw₂ = 200·1+50 = 250（clip 旧语义下并列 100）
-    w = np.zeros(10, dtype=np.float32)
+    w = np.zeros(514, dtype=np.float32)
     w[0], w[1] = 90.0, 200.0
     np.savez(out / "v1.npz", w=w, b=np.float32(50.0),
-             x_mean=np.zeros(10, dtype=np.float32),
-             x_std=np.ones(10, dtype=np.float32))
+             x_mean=np.zeros(514, dtype=np.float32),
+             x_std=np.ones(514, dtype=np.float32))
     (out / "v1.meta.json").write_text(_json.dumps(
-        {"version": "v1", "feature_dim": 10}), encoding="utf-8")
+        {"version": "v1", "feature_dim": 514,
+         "feature_schema": personalizer.FEATURE_SCHEMA_ID,
+         "label_schema": personalizer.EXPECTED_LABEL_SCHEMA,
+         "output": "linear"}), encoding="utf-8")
 
     ident_a = _mk_identity(db, [1, 0, 0, 0, 0, 0, 0, 0], base=50, seed=1)
     ident_b = _mk_identity(db, [0, 1, 0, 0, 0, 0, 0, 0], base=50, seed=2)

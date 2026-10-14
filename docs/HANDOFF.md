@@ -5,14 +5,441 @@
 
 ## 当前状态快照
 
-- **最新完成批次**：R18（v1.10.0：独立设置页 + 三档性别策略 + 全库分批重建面容），2026-10-08
-- **下一批次**：部署 R17/R18；用户验收 R15-R18 浏览器交互、快速拖动与数据落库；继续验收 R11-R14（导出/导入；图片分析；同评/撤销；双池并行；播放三项；新 UI；启用任务化与进度；分数去饱和观感），并复检 R8-R10 移动端播放项
-- **版本**：**v1.10.0 源码就绪，待部署**；R16 v1.9.1 已部署并通过最终容器完整回归与技术性播放压测
-- **项目根**：`D:\Code\Sophos`（原 `X:\Sophos` 为 SMB 盘；backend/.venv 已重建：Python 3.11 + requirements。前端 node_modules/.bin 迁移失效，build 用 `node node_modules/vite/bin/vite.js build` 或重装 npm install）；测试片源 `\\Nas02\temp\Sophos_data`（即 Z:\Sophos_data；`fail_sample\` 为 R9 报障的 8 个样本）
+- **最新完成批次**：`v2.0.0` GitHub 发布，2026-10-14
+- **下一批次**：继续生产批处理与样本积累；Shadow 仅保留对照与审计能力，未证明显著收益前不替换现行提取
+- **版本**：源码 **v2.0.0**；生产运行镜像为 `sophos:2.0.0-prod.7-20261013`（镜像内版本 `2.0.0-prod.7`）；开发 5902 保留 `2.0.0-dev.24`
+- **当前 VUbuntu 开发源码**：`/mnt/NAS02-Code/Sophos`。2.0 工作已进入 Git；生产切换与恢复材料以 `/home/docker/Sophos/README.md`、`/home/docker/Sophos/maintenance/20261013-prod7-review-fixes/` 为准。
+
+## 2026-10-11 基线清理
+
+生产 18190 固定为 `1.12.0` 发布镜像；5902 保持 `2.0.0-dev.10`。生产 Compose 不再从 2.0 工作树自动构建。本次未重启这两个环境。
+
+现用开发 `data/`、基础模型 `models/`、测试视频、个人化模型及工程验收文本仍在 `/root/Documents/Codex/2026-10-10/Sophos-2.0-development/`，属于运行依赖。历次 `sophos-pre-*.db`、S1 迁移/lineage 演练副本和旧镜像已清理；下文旧备份路径只作历史记录。当前源码与开发数据库一致快照、精确删除清单、模型校验记录统一在 `/home/docker/Sophos/maintenance/20261011-cleanup/`。
+
+生产/开发定位、启动配置与恢复材料以 `/home/docker/Sophos/README.md` 为准。S4-B1 人工验收状态保持待验收。
 
 ## 当前进行中
 
-R17/R18 待部署：评分/对比页可从当前面容进入同视频面容抽屉并整体/逐个评分；移动端面容抽屉返回只关闭抽屉；新增指定视频重提与全库分批重建面容 API；抽帧 ffmpeg 降优先级。R16/R15 待用户浏览器验收：时间轴、快速拖动、任务排序、视频面容评分抽屉。R14 与 R11-R13 复检项见上文。
+2.0 源码已按生产 `prod.7` 冻结代码正式化为 `v2.0.0` 并同步 GitHub。后续重点：继续生产 pending 视频批处理、补充隔离训练与盲标注样本；Shadow 仅作为对照审计，不启用为默认替换链路。
+
+---
+
+## 交接记录 — 生产面容评分训练链路修复与 v16 训练评估（2026-10-12，v2.0.0-prod.4）
+
+### 结论
+
+1. 生产 18190 升级为 `2.0.0-prod.4`：修复 `/api/train/status` 缺少 `select` 导入导致的 500；为 FastAPI 0.143 显式声明激活接口 JSON body；当前模型评估改用受长度校验的 512 维 embedding 特征，避免异常维度造成 500。
+2. 定向回归 `42 passed`；生产数据副本冒烟通过。升级前在线备份 `maintenance/20261012-training-prod4/sophos-before-training-prod4.db`，SHA-256 `858ed6d6b8372fe536c9db8d5ec151283ce546a9f9cb50289b1d99bb83300d06`。
+3. 生产训练 job `#166` 完成，生成 `v16`：126 个绝对评分、196 个 pair，训练 MAE `0.17`、训练 pair accuracy `0.949`。仅训练指标，不代表独立泛化收益。
+4. 独立评估 run `#20` 完成：E0 `64.05%`、E1 `63.04%`、E2 `61.52%`、E3 `53.67%`、E4 `60.25%`；隔离训练完整特征 pair 196，仍低于建议的 300。`v16` 未启用，活动版本保持 `v15`。
+5. 生产隔离训练池当前约 4,246 个 identity（均已带基础分）、194 个隔离普通对比；“训练池优先”接口可正常返回未进入盲标注的身份。下一步优先补充高分层隔离 pair，达到 300 后再重新训练评估。
+
+### 验证
+
+1. 生产健康：`{"status":"ok","version":"2.0.0-prod.4","db":"ready"}`。
+2. `/api/train/status`、`/api/faces/pair?strategy=isolated_training` 均 HTTP 200。
+3. 训练与评估均为真实生产数据写入；未触发启用/停用，`active_score_run_id=18`、`active_pers_model=v15` 未变化。
+
+---
+
+## 交接记录 — 迁移种子面容归属彻底修复（2026-10-12，v2.0.0-prod.1 数据修复）
+
+### 根因
+
+1. 维护者确认排第二的视频 #49 仍串脸。逐项复核发现合并脚本存在通用映射 bug：开发种子 `face.video_id` / `face_identity.video_id` 未按目标库 video ID 偏移。开发视频 #49 的 28 个 identity 被错误挂到生产同 ID 视频 #49；其他低 ID 生产视频也被污染。
+2. 此前只修 `rep_face_id` / 成员 face / 缩略图，没有发现最上层的 video ID 映射错误，因此修复不完整。
+
+### 修复与验证
+
+1. 按开发源库精确重建 395 个种子 identity 的 video、rep face、2,256 个成员 face 归属；正式缩略图仍按 identity 新 ID 保留。
+2. 恢复 14,065 个原生产视频的原始 `status/status_msg/identity_count` 与媒体字段，避免种子合并污染生产视频缓存字段；52 个开发种子视频标为 `missing`（其源文件未挂载到生产），但评分、对比、盲标注、评估和缩略图记录保留。
+3. 新处理视频 #549 保留 `done`、101 identity；批处理 job #148 在重启后变为 failed（只完成该批 1/4，不误报完成）。
+4. 重启生产容器后验证：#549 101 个面容全部归属 549；生产 #49 0 个面容；开发种子 #14115 28 个面容全部归属 14115。全库 `rep_face` 跨视频 0、成员 face 跨视频 0、`quick_check=ok`、`foreign_key_check=0`。
+
+### 使用影响
+
+1. 生产视频不再混入开发种子面容；开发种子面容保留在 #14067–#14118 的 missing 历史记录下，仍可用于盲标注/评估。视频库需刷新后查看。
+2. 本次不修改评分、对比、盲标注答案、模型和历史评估结果。
+
+
+## 交接记录 — 隔离训练对比优先策略（2026-10-11，v2.0.0-dev.24）
+
+### 结果
+
+1. 新增普通对比策略 `isolated_training`：候选身份硬排除所有出现于 `blind_annotation_pair` 的身份（包括 pending），仅在隔离身份内选择未对比 pair；分层优先 high-high、same-mid、same-low、high-mid、high-low、low-mid，层内优先分数接近并带轻随机。
+2. 新增运行时设置 `prefer_isolated_training_pairs`，默认开启；设置页沿用现有卡片与 switch 风格，对比页新增“训练池优先”选项并在初始化时读取设置。外部 UI 重构保持不变。
+3. 当前开发库核验：395 个 identity，40 个从未进入盲标注（high 3 / mid 23 / low 14），其中 22 个已有评分，隔离普通对比 3 条。开启后普通对比会优先消耗这 40 个身份的有效 pair。
+4. 维护者目标：先补齐 40 个隔离身份的普通评分；再优先完成 120 对隔离普通对比（当前约需 115 对），然后重跑 E2–E4。若返回“暂无可对比的面容”，说明当前隔离池 pair 已耗尽，不要自动混入盲标注身份。
+
+### 验证
+
+1. 新增服务/API/设置测试：策略排除 pending 盲标注身份、耗尽返回 `None`、API 接受 `isolated_training`、布尔设置校验。
+2. 定向测试 **23 passed**；完整后端回归 **284 passed, 10 skipped**；前端生产构建通过（仅既有 chunk size warning）。
+3. dev.24 镜像 SHA-256 `4353d1f3dabb6667be9737f07b2bda42a4866184725d6bffa6830d358314895b`；5902 本机与局域网健康均返回 `2.0.0-dev.24`。真实验证 `/api/faces/pair?strategy=isolated_training` 返回 identity 426/541，两者均未进入盲标注且同属 high 分层。生产 18190 保持 `1.12.0`。
+
+---
+
+## 交接记录 — 隔离训练中间检查（2026-10-11，v2.0.0-dev.24 数据更新）
+
+### 结果
+
+1. 维护者完成一批“训练池优先”普通对比与同时评分。隔离训练 pair 从 3 增至 **42**，评估器确认完整特征 pair **44**（普通 pair 截止/写入时点略有差异）；隔离 identity 仍为 40，评分覆盖 **26/40**（high 2/3、mid 15/23、low 9/14）。
+2. 隔离 pair 分层：same-mid 36、same-high 3、same-low 3；当前策略已有效避开盲标注身份，优先产出同层训练样本。
+3. 新建评估 run #7：E0 67.55%（CI 62.08–72.58%），E1 64.57%（CI 59.02–69.75%），E2 59.93%（CI 54.32–65.30%），E3 57.95%（CI 52.31–63.38%），E4 59.60%（CI 53.98–64.98%）。E2–E4 已解封但均低于 E0/E1，不启用任何候选。
+4. 距离原定 120 对目标还差 **76** 个隔离 pair；建议继续使用“训练池优先”对比，并优先补剩余 14 个身份的普通评分（尤其 high 1、mid 8、low 5）。到 120 对后重跑 E2–E4，再决定是否进入下一开发批次。
+
+### 验证
+
+1. run #7 状态 ready，E0–E4 均无 missing pair；默认模型保持 v5，未启用任何候选。
+
+---
+
+## 交接记录 — 盲标注批次消化与分层评估（2026-10-11，v2.0.0-dev.23）
+
+### 结果
+
+1. 20/20 个新增测试视频全部提取完成；3 个视频当前无人脸（id 38、46、51），其余合计显著扩大 identity 池，开发库 identity 总数 **395**。
+2. 维护者完成盲标注会话 #9：100/100 有效作答（45 左、47 右、8 差不多）。累计有效偏好评估 pair 达 **134**，排除 skip 15、tie 19、unclear 1。
+3. SCUT penultimate 特征缓存重建完成：395/395 identity，run #2 ready。
+4. 评估 run #5：E0 70.90%（CI 62.71–77.92%），E1 70.90%（62.71–77.92%），E2 68.66%（60.38–75.90%），E3 50.75%（42.38–59.07%），E4 54.48%（46.04–62.67%）。当前 E2–E4 均低于 E0/E1，不改默认模型。
+5. 隔离训练 pair 仅 **27**；结论边界保持“观察性指标，不证明收益”。
+6. 评估 manifest 与训练页新增分层 pair 分布：`mixed high-low 11`、`mixed high-mid 16`、`mixed low-mid 48`、`same high 1`、`same low 9`、`same mid 49`。下一步优先补 same-high 与 mixed/high 相关样本。
+
+### 验证
+
+1. 针对评估测试 **5 passed**；完整后端回归 **284 passed, 10 skipped**；前端生产构建通过（仅既有 chunk size warning）。
+2. dev.23 镜像 SHA-256 `47b4e5d8eb5d0c8321a04540953c5a7fb81bc37d1d80924a5a77b4515caedb5c`；5902 健康返回 `2.0.0-dev.23`。
+
+---
+
+## 交接记录 — 测试视频批次 2 与交互修复（2026-10-11，v2.0.0-dev.22）
+
+### 测试视频
+
+1. 经维护者授权，从生产只读视频卷复制 20 个生产库已识别、时长 35.91–590.17 秒、体积最小的候选视频到开发 `data/videos/`；总计 **2,954.31MiB**，20/20 SHA-256 与源文件一致。生产视频与生产数据库零写入。
+2. 清单记录：`/root/Documents/Codex/2026-10-10/Sophos-2.0-development/production-videos-batch2.json`，包含生产 video id、源路径、尺寸、时长、编码与 SHA-256。
+3. 开发库扫描结果：`added=20, changed=0, missing=0, unchanged=32`；新增视频 id 33–52。批处理已启动并断点续跑，完成后需核对 20/20 状态与 identity 数。
+4. 选择边界：严格 30–180 秒且 ≤50MiB 的生产库候选不足 20 个；本批放宽到 30–600 秒，并按体积升序取最小 20 个，避免把更大文件带入开发盘。
+
+### 交互修复
+
+1. 移除“对比”与“盲标注”中图片自身的 `el-image-viewer` 预览；对比页图片点击只保留卡片选优，盲标注页图片点击保留打开本篇面容抽屉。
+2. 前端生产构建通过（仅既有 chunk size warning）；后端健康定向测试 1 passed。
+3. dev.22 镜像 SHA-256 `bd4630e80da3169c4ea5bc6bc44d5a7435ff39ba2a3443ff49cda96bd780553f`；本机与局域网健康均返回 `2.0.0-dev.22`。
+
+---
+
+## 交接记录 — S4 隔离线性头评估（2026-10-11，v2.0.0-dev.21）
+
+### 结论
+
+1. E2 使用 identification embedding512，E3 使用冻结 SCUT penultimate512，E4 使用两者拼接的 1024 维特征；三者均只用普通 `PairComparison` 训练，已作答盲标注中的身份整体排除，评估仍用独立盲标注 pair。
+2. 修复 SQLite BLOB 直接参与矩阵运算导致 E2/E4 500 的问题：读取时反序列化为 `float32[512]`，并校验长度与非有限值。
+3. pairwise logistic 线性头保留标准化、梯度截断与最小 8 个隔离训练 pair 门槛；E4 只有 identification 与 SCUT 特征都齐备才进入训练，不再用零向量补齐。
+4. manifest 新增 `training_pairs_with_complete_features.E2/E3/E4`，blocked reason 区分训练样本不足、特征缓存缺失与特征不完整。
+
+### 验证
+
+1. 针对性测试 **5 passed**：覆盖盲标注身份排除、E2/E3/E4 同批 ready、SCUT 缓存缺失时 E3/E4 blocked、API 评估 run。
+2. 完整后端回归 **284 passed, 10 skipped**（dev.20 依赖镜像 + 当前源码只读挂载 + 现用 ONNX 模型）。
+3. dev.21 镜像 SHA-256 `4d158d70df775ee56725faada127cfb98244845503e7a7f00914019b9b19b7a0`；重启后 190/190 SCUT 特征缓存保持 ready，`/api/health` 本机与局域网均返回 `2.0.0-dev.21`。
+4. 真实库 run #3：E0 78.12%（CI 61.25–88.98%），E1 68.75%（51.43–82.05%），E2 71.88%（54.63–84.44%），E3 56.25%（39.33–71.83%），E4 68.75%（51.43–82.05%）。
+5. run #3 仅 **32 个评估 pair / 9 个隔离训练 pair**，全部实验均为观察性指标，不得宣称模型收益或切换默认模型。
+
+### 空间治理
+
+保留 `2.0.0-dev.20` 作为当前直接回滚镜像，移除无容器引用的 dev.16–dev.19 镜像；生产镜像与运行数据不变。
+
+---
+
+## 交接记录 — Shadow 审核与存储治理（2026-10-11，v2.0.0-dev.17）
+
+### 结论
+
+1. 维护者审核 Shadow：部分不完整面容确被筛除，但正面度提升不显著；视频 66、69 等质量尚可面容漏项。Shadow 相比原版提取暂无显著收益，后续不得按现有结论宣称改进。
+2. 前端刷新后用 `sessionStorage` 恢复当前功能页；评分、对比、盲标注、对照等标签刷新后不再回到首页。
+3. 对比、盲标注、对照的图片全屏查看均支持点击外围遮罩关闭。
+4. 新增数据库空闲页自动收缩：仅任务全空闲、`quick_check=ok`、空闲页 ≥128MiB 且 ≥10% 总页时执行；VACUUM 后截断 WAL。设置页可开关和调阈值。
+5. 开发残留清理：保留唯一测试库和一个 dev.16 前备份；移除旧开发容器、dev.10–dev.15 镜像、源码侧 `.venv`/杂散帧/浏览器 profile。
+6. 生产库手工维护：先暂停长任务并做 SQLite online backup，再收缩主库。数据库从 **4.24GiB** 降到 **135MiB**，`quick_check=ok`，视频/面容/身份/任务计数与备份一致；健康保持 `1.12.0`。
+7. 生产收缩前备份：`/home/docker/Sophos/backups/sophos-before-vacuum-20261011-1738.db`，SHA-256 `b8c319a0ab7d000e1848c61f3483e3471c82a807cbcce77105f0633f2dc32598`。
+8. 完整后端回归 **286 passed**；dev.17 镜像 SHA-256 `24918f8ae95f4a139bfa2c007669865805c7c80382b2ec446a14034916c902e0`。
+
+---
+
+## 交接记录 — Shadow 对照稳定性修复（2026-10-11，v2.0.0-dev.16）
+
+### 实现摘要
+
+1. 盲标注已由维护者确认通过人工验收；盲标注数据仍不回流普通训练反馈，也不作为模型效果结论。
+2. dev.15 增加稀少正脸相位补采：优质正脸占比低于 `rare_frontal_ratio` 时追加 1/4 与 3/4 相位，改善短暂正脸漏项。
+3. dev.16 对相位样本按来源帧与 embedding 精确去重；当初聚类组数已超过 3 面/人上限时跳过补采，避免大量面容场景碎片继续放大。
+4. Shadow 展示复用当前链路的 3 面/人上限与正脸代表门控；观察帧仍全量保留，评分继续按成员观察计算，不丢审计证据。
+5. 保留 dev.15 前数据库在线备份；生产 18190 未修改。
+
+### 验证与回滚
+
+- 完整后端回归 **283 passed**；5902 health 为 `2.0.0-dev.16`，DB ready。
+- 真实视频 9：当前 2 / Shadow 2，其中 2 个相位样本，稀少正脸漏项保持修复。
+- 真实视频 6：当前 77 / Shadow dev.15 为 133；dev.16 降至 46，观察帧 117，代表全部正脸，代表平均绝对 yaw 7.4°、当前 7.8°。该结果说明展示门控有效，不等同于通用模型质量结论。
+- 视频 6 与视频 9 的 Shadow 评分 job 均 done，评分覆盖 117/117 与 2/2 观察帧。
+- 镜像 `sophos:2.0.0-dev.16`：`sha256:c0107b460ee7138bdc900491fa52d53b22fd0745ba5a9228c3054f1d7edad8d1`。
+- dev.16 前手工备份：`/root/Documents/Codex/2026-10-10/Sophos-2.0-development/backup-sophos-before-dev16-20261011-manual.db`，SHA-256 `fb42519bc3041b06f6ab7c0d4c4dbe6d4a17126cdc991f5e289bffb7f83c4aa7`。
+
+---
+
+## 交接记录 — 盲标注渲染与图片放大验收修复（2026-10-11，v2.0.0-dev.14）
+
+### 实现摘要
+
+1. 根因：`BlindView` 用 `v-for` 直接遍历整个 pair 对象；除 `left/right` 外，`id/status/session_id` 也被当作卡片渲染，形成三张错误占位卡。
+2. 盲标注改为显式遍历 `['left', 'right']`，只渲染两张真实面容；样式改为 scoped，避免页面通用类互相污染。
+3. 盲标注、普通“对比”和“对照”图片均放大；点击图片可打开全屏查看器，关闭后原交互不变。
+4. 普通对比卡片点击仍提交选择；图片点击只放大，不触发提交。盲标注卡片点击仍打开本片面容抽屉；图片点击只放大。
+
+### 验证与回滚
+
+- 完整后端回归 **279 passed**；前端生产构建通过，仅保留既有 chunk size warning。
+- 5902 真实浏览器 DOM 验证：盲标注页 `.blind-card=2`、`.blind-img=2`，错误说明卡不再出现，两张缩略图 URL 有效。
+- 普通对比两张图与 Shadow 代表图 API 均 200 `image/jpeg`。生产 18190 未修改。
+
+---
+
+## 交接记录 — Shadow 随机轮换抽样（2026-10-11，v2.0.0-dev.13）
+
+### 实现摘要
+
+1. 新增 `POST /api/shadow/start-random`：从“已完成且当前有正式面容”的视频中随机选择 1–20 个，不按固定评分排序反复取同一视频。
+2. 批量模式为每个 run 创建独立 `shadow_extract` job；单个失败只标记该 run，不吞掉同批其他任务。
+3. 前端改为“随机轮换生成”，并默认开启“每视频只看最新”，避免同一视频的重复历史 run 淹没结果；可取消勾选查看全部时间线。
+
+### 验证与回滚
+
+- 完整后端回归 **279 passed**；前端生产构建通过，仅保留既有 chunk size warning。
+- 5902 真实验证：连续随机选中视频 29 与 9；run #47 输出 4 identities，run #48 输出 1 identity，两个 job 均 done。
+- dev.13 镜像 SHA-256：`156408af77326289c79f87bf90484b6a57b2907f93494693a5b91a1386bcc4a5`。
+- 替换前数据库备份：`backup-sophos-before-dev13-20261011-154249.db`，SHA-256 `fcdb994f56f21d86b8afd37d9906441fe5ea56f4956c077d76285817be2cd4af`。
+
+---
+
+## 交接记录 — Shadow 可对照样本准入（2026-10-11，v2.0.0-dev.12）
+
+### 实现摘要
+
+1. Shadow 启动入口不再把“找不到面容”作为对照目标：视频必须 `done` 且当前正式 `face_identity` 数量大于 0。
+2. 后端按数据库实数查询校验，前端默认值只从 `identity_count > 0` 的视频中选取；无候选时禁用并提示“暂无可对照视频”。
+3. 无人脸或当前链路 0 面容的视频返回 409 `NO_ELIGIBLE_VIDEOS`，错误信息明确为“videos must be done and already have current faces”。
+
+### 验证与回滚
+
+- 完整后端回归 **278 passed**；前端生产构建通过，仅保留既有 chunk size warning。
+- 5902 真实验证：视频 1（`blank.mp4`，当前 0 面容）启动被 409 拒绝；视频 3（当前 2 面容）允许启动并生成 4 个 shadow identity。
+- dev.12 镜像 SHA-256：`ef8dafdb22bbf0461bbeabe04fc7f9dd15925eaa3b23fc652e5013b59c03258d`。
+- 替换前数据库备份：`backup-sophos-before-dev12-20261011-123258.db`，SHA-256 `933ec93c4c429bcd188fb687211c4169e29025b7133c0b88ae9c44be6a9bf0db`。
+
+---
+
+## 交接记录 — S4-B1 验收修复（2026-10-11，v2.0.0-dev.11）
+
+### 实现摘要
+
+1. 盲标注页面的卡片模板内联到 `BlindView.vue`，修复未注册 `<blind-card>` 导致页面只渲染空标签的问题；现有会话 API 与缩略图本身有效。
+2. Shadow 默认视频不再固定为 `blank.mp4` 对应的视频 1，启动时优先选择已完成且 `identity_count > 0` 的视频。
+3. Shadow 复用主提取的性别门全拒保底：CLIP 优先作为女性证据、缺失时回退 face-only；只保质量、姿态、遮挡都满足要求的最优 1 组，纯男性或证据不足仍为 0。
+4. Shadow API 返回现行提取状态说明，前端对空结果显示“未检测到人脸 / 门控拒绝 / 保底成功”的区分原因。
+
+### 验证与回滚
+
+- 完整后端回归 **277 passed**；前端生产构建通过，仅保留既有 chunk size warning。
+- 5902 真实验证：盲标注会话 #4 有 99 对待处理，下一对包含左右缩略图；视频 4 shadow run #36 输出 1 identity，视频 11 run #37 输出 1 identity；视频 18 run #38 保持 0，符合保底护栏。
+- dev.11 镜像 SHA-256：`ac9fb2e46554bd35498c9f242180f6d394d67cb1b67aed7f7d921350145e7bc7`。
+- 替换前数据库备份：`backup-sophos-before-dev11-20261011-105448.db`，SHA-256 `8f9c1d3d77de5837cfa22ae4ddb29d4471b4a56897bc2b267f4d9f264401a1c5`。
+
+---
+
+## 交接记录 — S4-B1（2026-10-11，v2.0.0-dev.10）
+
+### 实现摘要
+
+1. 新增独立盲标注会话与 pair 表，记录随机左右顺序、身份组合、资产版本、stimulus 链接、答案与完成时间。
+2. 新增盲标注 API：生成批次、取下一对、提交答案；响应隐藏基础分、个人分和历史评分。
+3. 前端新增“盲标注”页，支持偏左、偏右、差不多、看不清、跳过；单片面容抽屉评分独立进行，不结束当前对比。
+4. 盲标注数据不写入普通评分/对比/事件表，不触发自动训练，也不得被当作个人模型效果证明。
+
+### 验证与回滚
+
+- 完整后端回归 **275 passed**；前端构建通过，仅保留既有 chunk size warning。
+- 5902 真实 API：6 对批次创建成功；`prefer_right` 与 `skip` 分别持久化，下一对响应不含预测分；`feedback_event=94`、`user_rating=52`、`pair_comparison=36` 未增长。
+- dev.10 镜像 SHA-256：`37cbdc6a6ef158e1ec60a3a6c735cd663e84edc0df94c7e91efce4fe5605b4b5`。
+- 替换前数据库备份：`data/sophos-pre-s4-dev10-20261011-003529.db`，SHA-256 `bb31296b85b9a84e9b5730498ce095abe5be056ba6e9075e66be87cf22540155`。
+
+---
+
+## 交接记录 — S3（2026-10-10，v2.0.0-dev.9）
+
+### 实现摘要
+
+1. 新增 `shadow_score_run` / `shadow_observation_score` / `shadow_identity_score`，保存模型 hash、输入 revision、manifest、观察原始分与身份聚合分。
+2. Shadow 观察保存原始帧宽高与人像资产内 bbox 坐标，评分时按资产比例映射回原始帧 bbox，符合 SCUT 训练输入口径。
+3. Shadow identity 保存成员 observation IDs，身份基础分为成员 raw/mapped median，并记录帧数与 spread。
+4. 相同 model/input 的 ready score run 直接复用；重复执行零评分调用。非 ready run 可重建，ready run 保留。
+5. 旧 shadow run 缺原始帧几何时 API 返回 `LEGACY_SHADOW_INPUT`，需重新生成 shadow；避免发布硬编码缩略图反推版本。
+6. 修复 shadow 基础采样时间戳从“已收集样本数”改为“抽帧索引”，防止空帧后时间错位与相位补采样重复。
+
+### 验证
+
+- 定向测试覆盖缓存复用、多帧聚合、异常状态、失败重建、旧库补列、API 任务完成与详情回读。
+- 完整后端回归 **272 passed**；前端生产构建通过（仅既有 chunk size warning）。
+- 真实视频 3 端到端：shadow 4 identities / 10 observations / 5 phase samples；SCUT 评分任务 done，4 个 identity 分数、6 帧中位数与 spread=17.0 已回读。
+- 同一 ready score run 重复提交：复用 run #5，job done，无重新评分进度/解码。
+- 5902 首页 200，绑定 `0.0.0.0:5902`；生产健康保持 `1.12.0`。
+- 镜像 SHA-256：`2b678398af325fd79ec8b0aace1c3fbebeb9f87920ebac090f9dd4b4a6ba32d1`。
+- 替换前备份：`/root/Documents/Codex/2026-10-10/Sophos-2.0-development/data/sophos-pre-dev9-final-20261011-000108.db`，SHA-256 `ac8656b94a845bf319c2b6f5eacf8f0d32f6f183a3ccfc26b377a681adeb449a`。
+
+### 待人工验收
+
+- 重新生成 1–3 个 shadow run 后点击“生成基础分”，检查分数、帧数、spread 与代表图观感。
+- 重复提交同一 ready run，确认任务完成且不再重复评分。
+- S3 分数仅用于候选对照，不作为默认列表或生产评分结论。
+
+### 运行时修复（2026-10-11）
+
+- 用户在人工评分后触发 train job #52，失败原因为个人化产物默认写入 `models/personalizer`，而 5902 将整个基础模型卷按只读挂载。
+- 修复为保留 `/candidate/models` 只读，同时单独 RW 挂载 `/candidate/data/models/personalizer -> /candidate/models/personalizer`；基础 ONNX 与可写个人化版本目录分离。
+- 重跑 train job #53 done：生成 `v1.npz` / `v1.meta.json`，39 条绝对评分 + 1 条 pair；未自动启用。
+- 备份：`data/sophos-pre-personalizer-mount-20261011-001423.db`，SHA-256 `76b17a770e46363a2d95a79569bb720acc680d6b816efaabf25671fb8bc50529`。
+
+### 对比 500 修复（2026-10-11）
+
+- 根因：撤销 pair 会删除 legacy row；SQLite 可能复用自增 ID，而 `feedback_event.legacy_pair_id` 保持唯一，导致同一 ID 再次写当前事件时触发 `UNIQUE constraint failed`。
+- 修复：当前 score/pair 写事件前检测 legacy ID 是否已被历史事件占用；若占用则把 legacy row ID 提升到历史最大值 + 1，再建立当前事件链接。
+- 回归补齐：撤销评分/对比后重新评分、重新对比，legacy score/pair 链接均保持唯一。
+- 完整后端回归 **272 passed**。5902 已重建部署，真实 pair 接口对比返回 200，并能继续取下一对；DB 检查 pair link 重复数为 0。
+- 修复前备份：`data/sophos-pre-pair-fix-20261011-002037.db`，SHA-256 `be847921b9b6a2c7b78f1909657d0aea94bb5c5bdb190a12577b6fe55d4dd231`。
+
+---
+
+## 交接记录 — S2（2026-10-10，v2.0.0-dev.6）
+
+### 背景
+
+继续 5902 隔离开发，目标先完成不可变 shadow 提取 generation，不替代现行主面容结果，不修改生产。
+
+### 实现摘要
+
+1. 从生产镜像恢复 `pipeline.py`、`config.py`、`test_face_admission.py`、`test_process_pipeline.py` 的 1.12 提取语义，消除 S1 源码回退风险。
+2. 新增 `extraction_run` / `shadow_observation` / `shadow_identity`；记录 source revision、配置与模型 hash、观察指标、embedding、人像资产与内容 hash。
+3. 新增 `shadow_extract` 后台任务与 `/api/shadow/*`；前端新增“对照”页，可查看当前代表与 shadow 代表。
+4. APP_VERSION `2.0.0-dev.3` → `2.0.0-dev.6`（dev.4/dev.5 为部署验证中的中间镜像）。
+
+### 验证
+
+- 完整后端回归 **264 passed**；前端生产构建通过（仅既有 chunk warning）。
+- 真实视频 13 run：当前 4 / shadow 4，37 observations，18 phase samples；四个代表时间戳与资产 SHA-256 与当前结果一致，证明可复现。
+- shadow 资产 API 4/4 均 200；容器重启后 run/observations/identities 计数不变。
+- 生产 `192.168.50.46:18190` 保持 `1.12.0`。5902 `2.0.0-dev.6` healthy。
+- 备份：`/root/Documents/Codex/2026-10-10/Sophos-2.0-development/data/sophos-pre-dev4-20261010-144538.db`，SHA-256 `424740d2cba8a8318872ef14a5a141d83e1a5b5f79a374d8e02b45095a0f23e3`。
+- 当前镜像 `sha256:d300ae10fa2e6532be4f844230e0a50a5b944dca23624091a279dcb4b7018612`；dev.3 容器停止并改名保留。
+
+### 待人工验收
+
+- 在“对照”页生成 1–3 个视频，判断 shadow 代表的清晰正脸质量与覆盖。
+- 对高密度或多面容视频验证暂停/恢复/取消，确认现行面容库不受影响。
+- 合并 S1 的评分、撤销、分析入口与历史审计体验。
+- S2 质量门槛通过后进入 S3；未达门槛则继续提取调优，不得将候选作为默认输入。
+
+### 追加修复
+
+- `v2.0.0-dev.7`：shadow run 列表接口补齐代表图数据；“对照”页显式分为当前提取与 Shadow 提取，并对零面容结果展示准入门说明。
+- `v2.0.0-dev.8`：shadow 常规候选为空时做宽松复检，仅保留质量最高的一个完整人脸并标记 `review`；真实无人脸仍保持 0。完整回归 265 passed。
+
+---
+
+## 交接记录 — S1（2026-10-10，v2.0.0-dev.3）
+
+### 背景
+
+生产 1.12.0 保持隔离。5902 使用 32 个测试视频与独立数据/模型卷，继续 Sophos 2.0 S1 数据底座开发，攒至一个版本集中人工验收。
+
+### 实现摘要
+
+1. **事件层**：新增 source revision、feedback subject/stimulus/event 与 identity lineage；启动幂等回填 legacy 数据。
+2. **当前写入与撤销**：score/thumbs/pair 与 legacy 表同事务双写；撤销写入 `undo:*` 事件并用 `replaces_event_id` 指向被修订基础事件，可撤销事件用 SQL 子查询排除已修订项。
+3. **分析来源**：负 ID 分析反馈显式映射 `analysis_face` subject 与分析缩略图 stimulus；历史分析反馈可增量补齐，孤儿负 ID 先标记 `analysis_face_unresolved`，对象恢复后可迁移。
+4. **恢复演练**：使用生产 SQLite online backup 快照补建 lineage 表并写入一条 synthetic one-to-one rehearsal 记录；生产运行库未修改。
+5. **版本**：APP_VERSION `2.0.0-dev.2` → `2.0.0-dev.3`。
+
+### 验证
+
+- 完整后端回归 **255 passed**，连续 3 次均通过；前端 `npm run build` 通过（仅既有 chunk warning）。
+- 5902 真实写入 score + pair 后撤销 pair：事件为 `score` / `pair` / `undo:pair`，legacy pair 删除；重启后 backfill 全 0，`quick_check=ok`，subject 引用 0 失效。
+- 分析用专用 Lena 合成视频完成：job done，1 face / 2 samples；分析 thumbs 事件为 `analysis_face`，stimulus available 且 SHA-256 64 字符。
+- lineage 快照含 629 identity，插入 1 条 `one_to_one` synthetic rehearsal；生产 health 保持 `1.12.0`。
+- 5902 health `2.0.0-dev.3`，首页与构建资产 200；容器 healthy；测试视频仍 32 个。镜像 ID 见 `image-2.0.0-dev.3.txt`。
+- 证据目录：`/root/Documents/Codex/2026-10-10/Sophos-2.0-development/`。
+
+### 待人工验收
+
+- 主库面容评分、pair、连续撤销后的 UI 重评/换对体验。
+- 外部分析上传与评分交互；确认负 ID 兼容不暴露到 UI。
+- 抽查历史评分浏览与撤销审计语义；确认 5902 数据隔离边界。
+- S1 验收通过后进入 S2 shadow generation，不授权生产切换或生产 schema 修改。
+
+---
+
+## 交接记录 — S0（2026-10-10，v2.0.0-dev.1）
+
+### 背景
+
+生产 1.12.0 已完成切换。按 Sophos 2.0 总体方案开启下一代数据流、质量准入、独立评估与规模访问开发；当前批次先冻结规格，不直接下载新 backbone、不做全库重提、不整体重写 UI。
+
+### 实现摘要
+
+1. 版本推进为 `2.0.0-dev.1`，仅用于 5902 开发候选，不表示生产可切换。
+2. 新增 `docs/PLAN_v2.0.0.md`，冻结六类产品语义、四套评估基准、默认试验参数和 S1 数据边界。
+3. ADR-036 明确 2.0 分阶段替换内部数据流；个人偏好效果必须用独立评估证明，未达标不自动启用。
+4. 5902 继续使用隔离数据副本与隔离模型目录；生产 18190 与生产数据只读或不动。
+
+### 待验收
+
+- 维护者确认 S0 语义与评估线后进入 S1。
+- 5902 测试集已扩展为 32 个视频：保留原 12 个样本，另从生产库只读复制 20 个 30MB 左右、20–600 秒文件；清单与 SHA-256 在 `/root/Documents/Codex/2026-10-10/Sophos-2.0-development/production-import-manifest-20261010.json`。
+
+### 验证
+
+- **S1-A（2026-10-10，v2.0.0-dev.2）**：新增 `media_source` / `source_revision` / `feedback_subject` / `stimulus_revision` / `feedback_event` / `identity_lineage`；启动时幂等回填 legacy 对象和反馈。当前不改变现有评分读写路径，旧表数据保留。
+- S1 回归 4 passed：覆盖旧标签零丢失、重复执行零新增、缺失刺激物显式 `stimulus_unavailable`、新增反馈追平；组合回归 13 passed。
+- 一致快照演练（含在线备份，非仅主 DB 文件）：首次回填 32 source / 32 revision / 190 subject / 190 stimulus，二次执行全部 0 新增；`quick_check=ok`。
+- 5902 已部署镜像 `sophos:2.0.0-dev.2`（`sha256:449e2f9647f13dfd419caf807c2814095987868599e6a4128cec03c784742d3a`）。真实 API 写入 1 条 score + 1 条 pair 后重启自动追平为 2 条事件；再次重启仍为 2 条，无重复；Faces API 仍能读到 score=8。
+- 前端构建通过（仅既有 chunk warning）；health/container、首页和构建资产均正常。生产 `18190` 未触碰。
+- `tests/test_health.py`、`tests/test_migrations.py`：9 passed；前端构建通过（仅既有 chunk size warning）。
+- 镜像 `sophos:2.0.0-dev.1`（`sha256:2c0ce25d7988bf352929a77daaf09b9b3538d4f8edb903bc3f529a7da0d69842`）运行于 `127.0.0.1:5902`，health/container 均 healthy；生产 `18190` 保持 `1.12.0`。
+- 扫描 added=20/changed=12；链式处理批次 8–15 全部 4/4 成功。最终 32 个视频均 done，190 个 identity、839 个 face、190 条基础分且无空 base score；SQLite `quick_check=ok`。
+- 前端首页和构建资产 200；抽样 direct 视频 Range 返回 206/1024 字节。
+- 初次处理任务 7 因新目录模型未复制而失败，未处理任何视频；复制并 SHA-256 对齐旧候选 7 个模型后重启并以任务 8–15 重跑成功。旧候选镜像 ID 保存在 `rollback-image-5902.txt`。
+
+---
+
+## 交接记录 — R20（2026-10-10，v1.11.0）
+
+### 背景
+
+用户反馈：视频库选库后还要能继续输入目录条件；后面的评分/对比更能代表当前审美，训练应更重视；“本片面容”评分后不应直接结束当前对比。
+
+### 实现摘要
+
+1. **视频库目录续筛**：库下拉允许手输目录；后端支持已知库精确匹配、手输目录匹配及其子目录，并兼容斜杠/反斜杠与末尾分隔符。
+2. **新旧反馈加权训练**：训练集按评分/对比写入顺序线性加权，最新记录权重为最早记录两倍；绝对评分与 pair 梯度均使用同一权重，两类样本总权重保持均衡。
+3. **独立 A/B 面容评分**：对比页分别提供 A/B 侧面容入口；抽屉评分只刷新抽屉数据，不触发当前对比换对。
+
+### 验证
+
+- 目标回归：`test_videos_api.py`、`test_personalizer.py` 共 **21 passed**。
+- 完整后端回归（容器依赖环境）：**231 passed**。
+- 前端 `npm run build` 通过（仅既有 chunk size warning）。
+- 部署前只读 `quick_check=ok`；保留停机备份 `/root/Documents/Codex/2026-10-10/sophos-v1110-deploy/sophos-stopped.db`（含 WAL）与镜像 `sophos:rollback-20261010-pre1110`。
+- v1.11.0 容器 healthy，`db=ready`，目录过滤 API 返回正常；最终镜像 `sha256:6edc6dcf8c97caf8e2e5af1c9dc76cc700d93f705ae0c18c8ad8cc93fc342b2e`。
+- 原链式任务 3383 在长聚类阶段无法及时暂停，重启按既有 stale-job 逻辑标记 failed；四个目标视频已回到 pending。临时恢复任务 3386 同样因单视频长聚类越过视频边界检查点而停止，四个目标视频最终均保持 pending，未启动全库链。
 
 ---
 

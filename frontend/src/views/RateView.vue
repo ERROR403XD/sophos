@@ -1,67 +1,48 @@
 <template>
-  <div v-if="loading">加载中…</div>
-  <div v-else-if="!face" style="text-align:center; padding:60px 0">
-    <el-result icon="success" title="没有待评分的面容"
-      sub-title="先到「任务与设置」添加目录并运行扫描/处理，或所有面容都已评分">
-      <template #extra>
-        <el-button @click="load">刷新</el-button>
-      </template>
+  <el-skeleton v-if="loading" class="surface loading-surface" :rows="8" animated aria-label="正在加载面容" />
+  <div v-else-if="!face" class="surface empty-surface">
+    <el-result icon="success" title="没有待评分的面容">
+      <template #extra><el-button @click="load"><AppIcon name="refresh" />刷新</el-button></template>
     </el-result>
   </div>
-  <div v-else style="max-width:860px; margin:0 auto; text-align:center">
-    <el-card shadow="hover" :body-style="{ padding: ui.isMobile ? '14px 10px' : '' }">
-      <img :src="face.rep_thumb" class="rate-face-img"
-           style="height:300px; width:auto; max-width:100%; border-radius:8px" />
-      <div style="margin:14px 0 4px">
-        <el-tag type="info" effect="plain">基础分 {{ face.base_score ?? '—' }}</el-tag>
-        <el-tag v-if="face.personalized_score != null" type="warning" effect="plain">
-          个性化 {{ face.personalized_score }}
-        </el-tag>
-        <el-tag type="info" effect="plain">{{ face.n_samples }} 帧</el-tag>
-        <el-tag v-if="face.female_prob_mean != null" type="info" effect="plain">
-          女性 {{ Math.round(face.female_prob_mean * 100) }}%<template
-            v-if="face.clip_female_mean != null">·C{{ Math.round(face.clip_female_mean * 100) }}%</template>
-        </el-tag>
-        <el-tooltip content="点击播放该视频（跳到这张面容出现的时刻）">
-          <el-tag effect="plain" style="cursor:pointer; max-width:100%" class="video-name-tag" @click="playCurrent">
-            {{ face.video_filename }} @ {{ fmtTime(face.timestamp_sec) }} ▶
-          </el-tag>
-        </el-tooltip>
-        <el-tag v-if="face.my_rating" type="success" effect="plain">已评: {{ face.my_rating }}</el-tag>
-        <div style="margin-top:8px; display:flex; justify-content:center; align-items:center; gap:8px; flex-wrap:wrap">
-          <span style="color:#909399; font-size:12px">遮挡标记：</span>
-          <el-switch v-model="face.occluded" size="small"
-                     active-text="有遮挡" inactive-text="无"
-                     @change="toggleOcclusion" />
+  <div v-else class="rating-workspace">
+    <el-card shadow="never" class="rating-card">
+      <div class="queue-strip"><span class="queue-label"><span class="status-dot"></span>评分队列</span>
+        <div><span>待评总数 <strong>{{ total }}</strong></span><span>本批剩余 <strong>{{ queue.length - 1 }}</strong></span></div>
+      </div>
+      <div class="rating-overview">
+        <div class="rating-portrait"><img :src="face.rep_thumb" class="rate-face-img" alt="当前待评分面容" /><span class="portrait-badge">#{{ face.id }}</span></div>
+        <div class="rating-info">
+          <h2>面容信息 <span>#{{ face.id }}</span></h2>
+          <div class="face-stat-grid">
+            <div class="face-stat"><span>基础分</span><strong>{{ face.base_score ?? '—' }}</strong></div>
+            <div v-if="face.personalized_score != null" class="face-stat"><span>个性化分</span><strong>{{ face.personalized_score }}</strong></div>
+            <div class="face-stat"><span>样本帧数</span><strong>{{ face.n_samples }}<small> 帧</small></strong></div>
+            <div v-if="face.female_prob_mean != null" class="face-stat"><span>女性概率</span><strong>{{ Math.round(face.female_prob_mean * 100) }}<small>%</small></strong></div>
+            <div v-if="face.clip_female_mean != null" class="face-stat"><span>CLIP 女性概率</span><strong>{{ Math.round(face.clip_female_mean * 100) }}<small>%</small></strong></div>
+          </div>
+          <div class="source-label">来源视频</div>
+          <button class="source-video" @click="playCurrent"><AppIcon name="play" /><span>{{ face.video_filename }}</span><span class="source-time"><AppIcon name="clock" />{{ fmtTime(face.timestamp_sec) }}</span></button>
+          <div class="rating-flags">
+            <el-tag v-if="face.my_rating" type="success" effect="plain">已评：{{ face.my_rating }}</el-tag>
+            <span>遮挡标记</span><el-switch :disabled="locked" v-model="face.occluded" active-text="有遮挡" inactive-text="无" @change="toggleOcclusion" />
+          </div>
         </div>
       </div>
-
-      <div style="margin:18px 0 8px; color:#909399">1-10 打分</div>
-      <div style="display:flex; justify-content:center; gap:6px; flex-wrap:wrap">
-        <el-button v-for="n in 10" :key="n" :disabled="submitting"
-                   :style="ui.isMobile ? 'width:44px; margin:0' : 'width:56px'"
-                   @click="rate('score', n)">{{ n }}</el-button>
-      </div>
-      <el-divider />
-      <!-- R13 UI 重排：主操作（好评/差评）大按钮一行居中；跳过/撤销降为次级
-           文字链接单独一行——按钮增多后不再挤在一行里 -->
-      <div style="display:flex; justify-content:center; gap:14px; flex-wrap:wrap">
-        <el-button type="success" size="large" :disabled="submitting"
-                   :style="ui.isMobile ? 'flex:1' : 'min-width:150px'"
-                   @click="rate('thumbs', 'up')">👍 好评</el-button>
-        <el-button type="danger" size="large" :disabled="submitting"
-                   :style="ui.isMobile ? 'flex:1' : 'min-width:150px'"
-                   @click="rate('thumbs', 'down')">👎 差评</el-button>
-      </div>
-      <div style="margin-top:10px; display:flex; justify-content:center; gap:18px">
-        <el-button link size="small" type="primary" @click="openCurrentVideoFaces">本片面容</el-button>
-        <el-button link size="small" @click="skip">跳过这张</el-button>
-        <el-button link size="small" :loading="undoing" @click="undoLast">撤销上一条</el-button>
-      </div>
-      <div style="margin-top:10px; color:#c0c4cc; font-size:12px">
-        本批剩余 {{ queue.length - 1 }} / 已加载 {{ total }} 个未评面容
+      <div class="rating-controls">
+        <div class="section-heading"><h3>评分</h3></div>
+        <div class="rating-scale"><el-button v-for="n in 10" :key="n" :disabled="locked" @click="rate('score', n)">{{ n }}</el-button></div>
+        <div class="rating-verdicts">
+          <el-button type="success" size="large" :disabled="locked" @click="rate('thumbs', 'up')"><AppIcon name="up" />好评</el-button>
+          <el-button type="danger" size="large" :disabled="locked" @click="rate('thumbs', 'down')"><AppIcon name="down" />差评</el-button>
+        </div>
       </div>
     </el-card>
+    <div class="rating-utilities">
+      <el-button :disabled="locked" @click="skip"><AppIcon name="skip" />跳过这张</el-button>
+      <el-button :loading="undoing" :disabled="locked" @click="undoLast"><AppIcon name="undo" />撤销上一条</el-button>
+      <el-button type="primary" plain :disabled="locked" @click="openCurrentVideoFaces"><AppIcon name="grid" />本片面容</el-button>
+    </div>
     <PlayerDialog ref="playerRef" />
     <FaceRatingDrawer ref="faceDrawerRef" :video="currentVideo" @rated="onVideoFacesRated" />
   </div>
@@ -79,6 +60,8 @@ const queue = ref([])
 const total = ref(0)
 const loading = ref(true)
 const submitting = ref(false)
+const occluding = ref(false)
+const locked = computed(() => submitting.value || undoing.value || occluding.value || loading.value)
 const face = computed(() => queue.value[0] || null)
 const playerRef = ref(null)
 const faceDrawerRef = ref(null)
@@ -139,11 +122,13 @@ function onVideoFacesRated() {
 }
 
 async function rate(type, value) {
-  if (submitting.value || !face.value) return
+  if (locked.value || !face.value) return
   submitting.value = true
+  const submittedId = face.value.id
   try {
-    await api.post(`/faces/${face.value.id}/rating`, { type, value })
-    queue.value.shift()
+    await api.post(`/faces/${submittedId}/rating`, { type, value })
+    queue.value = queue.value.filter(item => item.id !== submittedId)
+    total.value = Math.max(0, total.value - 1)
     prefetchNext()
     if (!queue.value.length) await load()
   } catch (e) {
@@ -155,15 +140,21 @@ async function rate(type, value) {
 
 // R1(P2)：遮挡人工标记（manual 覆盖 auto）。遮挡面容保留可评分，仅影响训练隔离
 async function toggleOcclusion(val) {
+  if (locked.value || !face.value) return
+  const target = face.value
+  occluding.value = true
   try {
-    await api.post(`/faces/${face.value.id}/occlusion`, { occluded: !!val })
+    await api.post(`/faces/${target.id}/occlusion`, { occluded: !!val })
   } catch (e) {
-    face.value.occluded = !val  // 回滚 UI
+    target.occluded = !val  // 回滚 UI
     ElMessage.error(errText(e))
+  } finally {
+    occluding.value = false
   }
 }
 
 function skip() {
+  if (locked.value || !face.value) return
   queue.value.push(queue.value.shift())  // 挪到队尾
   prefetchNext()
 }
@@ -173,12 +164,13 @@ function skip() {
 const undoing = ref(false)
 
 async function undoLast() {
-  if (undoing.value) return
+  if (locked.value) return
   undoing.value = true
   try {
     const r = await api.post('/faces/undo')
     if (r.data.kind === 'rating') {
       const fr = await api.get(`/faces/${r.data.identity_id}`)
+      queue.value = queue.value.filter(item => item.id !== fr.data.id)
       queue.value.unshift(fr.data)  // 放到队首：下一屏即这张，可重新打分
       total.value += 1
       prefetchNext()
@@ -196,12 +188,3 @@ async function undoLast() {
 
 onMounted(load)
 </script>
-
-<style>
-/* R6 移动端：面容图自适应视口高度；长文件名标签截断防撑破卡片 */
-@media (max-width: 768px) {
-  .rate-face-img { height: auto !important; max-height: 44vh; }
-  .video-name-tag { display: inline-block; max-width: 100%; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
-}
-</style>

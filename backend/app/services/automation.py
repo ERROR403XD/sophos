@@ -25,6 +25,7 @@ from sqlalchemy import func, select
 
 from app.db import session as db_session_mod
 from app.db.models import Video
+from app.services import maintenance
 from app.services import runtime_settings
 from app.services.kv import get_kv, set_kv
 from app.services.jobs import has_active_job, submit_job
@@ -83,6 +84,8 @@ def tick() -> dict:
             ).scalar_one()
             if pending > 0 and _submit_process_batch(db):
                 actions["process"] = True
+        if cfg["db_auto_vacuum_enabled"] and maintenance.maybe_vacuum(db):
+            actions["db_vacuum"] = True
     return actions
 
 

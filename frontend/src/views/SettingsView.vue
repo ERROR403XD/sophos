@@ -1,7 +1,7 @@
 <template>
-  <div style="max-width:900px; margin:0 auto">
-    <el-card shadow="never" style="margin-bottom:16px">
-      <template #header>面容与处理</template>
+  <div class="settings-workspace">
+    <el-card class="settings-panel" shadow="never" style="margin-bottom:16px">
+      <template #header><div class="card-heading"><AppIcon name="blind" /><span>面容与处理</span></div></template>
       <div class="settings-grid">
         <div>
           <div class="settings-label">面容性别</div>
@@ -10,32 +10,27 @@
             <el-radio-button value="male">仅男性</el-radio-button>
             <el-radio-button value="all">全部</el-radio-button>
           </el-radio-group>
-          <div class="settings-help">只影响后续处理与“重新进行人脸识别”，不改变已提取面容。</div>
         </div>
         <div>
-          <div class="settings-label">处理分批大小（个/批）</div>
+          <div class="settings-label">每批视频数</div>
           <el-input-number v-model="runtimeSettings.process_batch_size" :min="1" :max="50" />
         </div>
         <div>
-          <div class="settings-label">同一视频同一人最多保留面容数（0 = 不限制）</div>
+          <div class="settings-label">每人面容上限（每视频，0 = 不限）</div>
           <el-input-number v-model="runtimeSettings.max_faces_per_person" :min="0" :max="500" />
-        </div>
-        <div>
-          <div class="settings-label">自动训练触发（新增评分/对比条数，0 = 关闭）</div>
-          <el-input-number v-model="runtimeSettings.auto_train_every" :min="0" :max="100000" />
         </div>
       </div>
     </el-card>
 
-    <el-card shadow="never" style="margin-bottom:16px">
-      <template #header>自动化</template>
+    <el-card class="automation-panel" shadow="never" style="margin-bottom:16px">
+      <template #header><div class="card-heading"><AppIcon name="settings" /><span>自动化</span></div></template>
       <div class="settings-grid">
         <div>
           <div class="settings-label">自动扫描工作目录</div>
           <el-switch v-model="runtimeSettings.auto_scan_enabled" />
         </div>
         <div>
-          <div class="settings-label">每天扫描时刻</div>
+          <div class="settings-label">每日扫描时间</div>
           <el-time-picker v-model="runtimeSettings.auto_scan_time" value-format="HH:mm"
                           format="HH:mm" :disabled="!runtimeSettings.auto_scan_enabled"
                           style="width:120px" placeholder="时刻" />
@@ -44,18 +39,31 @@
           <div class="settings-label">自动处理面容</div>
           <el-switch v-model="runtimeSettings.auto_process_enabled" />
         </div>
+        <div>
+          <div class="settings-label">空闲时自动收缩数据库</div>
+          <el-switch v-model="runtimeSettings.db_auto_vacuum_enabled" />
+        </div>
+        <div>
+          <div class="settings-label">数据库空闲页阈值（MiB）</div>
+          <el-input-number v-model="runtimeSettings.db_free_threshold_mb" :min="1" :max="10240" />
+        </div>
+        <div>
+          <div class="settings-label">优先推送隔离训练对比</div>
+          <el-switch v-model="runtimeSettings.prefer_isolated_training_pairs" />
+          <div class="settings-help">优先选择未进入盲标注的身份，用于 E2-E4 隔离评估。</div>
+        </div>
       </div>
       <el-divider style="margin:14px 0" />
-      <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
+      <el-button type="primary" :loading="saving" @click="save"><AppIcon name="save" />保存设置</el-button>
     </el-card>
 
-    <el-card shadow="never">
-      <template #header>面容库重建</template>
+    <el-card class="danger-panel" shadow="never">
+      <template #header><div class="card-heading"><AppIcon name="warning" /><span>面容库重建</span></div></template>
       <el-alert type="warning" :closable="false" show-icon style="margin-bottom:12px">
         将按分批设置重跑全部视频，应用最新面容优选与性别设置。已训练模型文件保持不变；
         旧面容派生评分/对比会被替换，人工记录无法可靠映射到新面容 ID 时会被删除。
       </el-alert>
-      <el-button type="danger" :loading="rebuilding" @click="rebuildFaces">重新进行人脸识别</el-button>
+      <el-button type="danger" :loading="rebuilding" @click="rebuildFaces">重建面容库</el-button>
     </el-card>
   </div>
 </template>
@@ -68,10 +76,12 @@ import { api, errText } from '../api'
 const runtimeSettings = reactive({
   process_batch_size: 4,
   max_faces_per_person: 5,
-  auto_train_every: 30,
   auto_scan_enabled: false,
   auto_scan_time: '03:00',
   auto_process_enabled: false,
+  db_auto_vacuum_enabled: true,
+  db_free_threshold_mb: 128,
+  prefer_isolated_training_pairs: true,
   gender_selection: 'female',
 })
 const saving = ref(false)

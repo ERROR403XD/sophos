@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.db.models import Video
 from app.db.session import get_db
 from app.services import runtime_settings
+from app.services.feedback_protection import protected_video_ids as _protected_video_ids
 from app.services.jobs import has_active_job, job_detail, submit_job
 from app.services.pipeline import _pending_video_ids  # noqa: PLC2701 —— 同包内复用
 
@@ -94,6 +95,13 @@ def rebuild_faces(db: Session = Depends(get_db)) -> dict:
             "code": "NO_VIDEOS",
             "message": "no videos are available for face rebuilding",
         })
+    protected_ids = _protected_video_ids(db, ids)
+    ids = [video_id for video_id in ids if video_id not in protected_ids]
+    if not ids:
+        raise HTTPException(status_code=409, detail={
+            "code": "ALL_VIDEOS_PROTECTED",
+            "message": "all videos have user ratings or pair comparisons",
+        })
     batch_size = runtime_settings.get_value(db, "process_batch_size")
     db.execute(update(Video).values(
         status="pending", status_msg=None).where(Video.id.in_(ids)))
@@ -103,4 +111,5 @@ def rebuild_faces(db: Session = Depends(get_db)) -> dict:
         "force_refresh": True, "batch_index": 1,
         "total_batches": max(1, -(-len(ids) // batch_size)),
     })
-    return {"job": job_detail(job), "total_videos": len(ids)}
+    return {"job": job_detail(job), "total_videos": len(ids),
+            "protected_videos": len(protected_ids)}

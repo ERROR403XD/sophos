@@ -2,7 +2,14 @@
 import pytest
 from sqlalchemy.orm import Session
 
-from app.db.models import FaceIdentity, PairComparison, UserRating, Video
+from app.db.models import (
+    BlindAnnotationPair,
+    BlindAnnotationSession,
+    FaceIdentity,
+    PairComparison,
+    UserRating,
+    Video,
+)
 from app.services.pairs import pick_pair
 
 
@@ -53,6 +60,29 @@ def test_pick_pair_none_when_exhausted(db, four_identities):
     assert pick_pair(db, strategy="random") is None
 
 
+def test_pick_pair_isolated_training_excludes_blind_identities(db, four_identities):
+    """隔离训练池硬排除所有已出现在盲标注中的身份，含 pending 记录。"""
+    i90, i80, i70, i10 = four_identities
+    session = BlindAnnotationSession(strategy="blind", requested_pairs=1,
+                                     manifest="{}")
+    db.add(session)
+    db.flush()
+    db.add(BlindAnnotationPair(
+        session_id=session.id,
+        left_identity_id=i90,
+        right_identity_id=i80,
+        low_identity_id=i90,
+        high_identity_id=i80,
+        status="pending",
+    ))
+    db.commit()
+
+    assert set(pick_pair(db, strategy="isolated_training")) == {i70, i10}
+    db.add(PairComparison(winner_identity_id=i70, loser_identity_id=i10))
+    db.commit()
+    assert pick_pair(db, strategy="isolated_training") is None
+
+
 def test_pair_api_flow(client, db, four_identities):
     r = client.get("/api/faces/pair?strategy=random")
     assert r.status_code == 200
@@ -76,6 +106,12 @@ def test_pair_api_flow(client, db, four_identities):
     assert client.get("/api/faces/pair?strategy=bad").status_code == 400
 
 
+def test_pair_api_isolated_training_strategy(client, db, four_identities):
+    r = client.get("/api/faces/pair?strategy=isolated_training")
+    assert r.status_code == 200
+    assert r.json()["a"]["id"] != r.json()["b"]["id"]
+
+
 def test_rating_endpoints(client, db, four_identities):
     target = four_identities[0]
 
@@ -94,10 +130,10 @@ def test_rating_endpoints(client, db, four_identities):
     assert client.post("/api/faces/9999/rating",
                        json={"type": "score", "value": 5}).status_code == 404
 
-    # my_rating = 最新一条（up）
+    # thumbs 可记录，但不得覆盖数值分展示与训练目标。
     items = client.get("/api/faces").json()["items"]
     mine = [i for i in items if i["id"] == target][0]
-    assert mine["my_rating"] == "up"
+    assert mine["my_rating"] == "8"
 
     # 统计
     stats = client.get("/api/ratings/stats").json()

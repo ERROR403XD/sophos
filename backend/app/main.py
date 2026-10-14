@@ -14,9 +14,9 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import APP_VERSION
-from app.api import (analyze, auth, faces, health, jobs as jobs_api, process,
-                     ratings, scan, settings as settings_api,
-                     thumbs as thumbs_api, train, videos, workdirs)
+from app.api import (analyze, auth, blind, faces, health, jobs as jobs_api, process,
+                     preference_evaluations, ratings, scan, settings as settings_api,
+                     shadow, thumbs as thumbs_api, train, videos, workdirs)
 from app.api.middleware import AuthMiddleware
 from app.config import settings
 from app.db import session as db_session_mod
@@ -25,6 +25,7 @@ from app.services import automation
 from app.services import hls as hls_svc
 from app.services import jobs as jobsvc
 from app.services import pipeline
+from app.services import score_runs
 from app.services.kv import seed_work_dirs_from_env
 
 log = logging.getLogger("sophos")
@@ -52,8 +53,11 @@ async def lifespan(_: FastAPI):
     with db_session_mod.SessionLocal() as db:
         stale = jobsvc.reset_stale_jobs(db)
         seeded = seed_work_dirs_from_env(db, settings)
+        legacy_run = score_runs.build_legacy_run(db)
         if stale or seeded:
             log.info("startup: stale jobs reset=%s, workdirs seeded=%s", stale, seeded)
+        if legacy_run is not None:
+            log.info("startup: registered legacy score run %s", legacy_run.id)
     pipeline.register_all()
     jobsvc.start_worker()
     automation.start_automation()  # R6.3：自动扫描/处理面容联动（默认关闭）
@@ -82,8 +86,9 @@ async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse
 
 for _router in (health.router, auth.router, workdirs.router, scan.router,
                 process.router, jobs_api.router, videos.router, faces.router,
-                ratings.router, train.router, settings_api.router,
-                thumbs_api.router, analyze.router):
+                blind.router, ratings.router, train.router, settings_api.router,
+                thumbs_api.router, analyze.router, shadow.router,
+                preference_evaluations.router):
     app.include_router(_router, prefix="/api")
 
 # frontend 构建产物托管（M5）；dist 不存在时跳过（纯后端模式）

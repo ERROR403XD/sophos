@@ -32,13 +32,13 @@ class Settings(BaseSettings):
     min_face_size: int = 80                  # 最小人脸边长 px（R2：64→80，压超小路人脸）
     female_threshold: float = 0.5            # 样本级性别记录口径（不再做准入过滤，ADR-014）
     gender_selection: str = "female"         # 面容准入：female | male | all
-    cluster_threshold: float = 0.68          # 视频内聚类余弦阈值
+    cluster_threshold: float = 0.72          # 视频内聚类余弦阈值：降低相似脸误聚合
     det_threshold: float = 0.5               # 人脸检测置信度阈值
 
     # ---- R1(P1/P2/P3)：面容准入与聚类（ADR-014） ----
     female_identity_threshold: float = 0.60  # identity 级女性裁决阈值（单样本 identity 用更严的 0.65，见 pipeline）
-    min_quality: float = 0.30                # 样本质量门（R3 v3：清晰度×尺寸×曝光×对比度四因子；宁缺毋滥）
-    max_yaw_deg: float = 80.0                # 姿态剔除阈值：只剔极端角度（probe_pose.py 定标后可调）
+    min_quality: float = 0.35                # 样本质量门（R3 v3：清晰度×尺寸×曝光×对比度四因子；宁缺毋滥）
+    max_yaw_deg: float = 30.0                # 姿态剔除阈值：偏保守，避免近侧面进入候选
     max_pitch_deg: float = 40.0
     merge_threshold: float = 0.78            # 聚类后合并 pass 的组间余弦阈值（防碎片化；R4 第一层"高置信直接合并"）
     merge_review_threshold: float = 0.72     # R4 第二层"中等相似谨慎合并"下限：[review, merge_threshold) 区间
@@ -49,6 +49,8 @@ class Settings(BaseSettings):
                                              # （单样本无投票修正，证据弱一档须比谨慎层 0.72 更严；0=关闭）
     max_samples_per_identity: int = 16       # mean_embedding 参与样本上限（修剪近重复帧）
     allow_side_rep: bool = False             # R2：rep 为侧脸（yaw>45°）的 identity 不入评分库（用户验收反馈）
+    require_frontal_rep: bool = True          # 入库代表必须 frontal，避免 16°–45° 近侧面进入候选
+    rare_frontal_ratio: float = 0.10          # 优质正脸占比低于该值时追加 1/4 与 3/4 相位补采
 
     # ---- R4(P2)：diverse pair 选择（仅排序信号，不落库、不产生人物关系） ----
     pair_sim_clearly_different: float = 0.40  # mean_embedding 余弦低于此值 → 明显不同人物（高置信）
@@ -58,8 +60,8 @@ class Settings(BaseSettings):
 
     # ---- R5：处理分批 + 面容上限（可在 WebUI 设置卡片运行时覆盖，见 services/runtime_settings） ----
     process_batch_size: int = 4               # process 任务每批视频数（链式分批，批间可插入其他任务）
-    max_faces_per_person: int = 5             # 同一视频同一人最多保留面容数（0 = 不限制）
-    cap_merge_floor: float = 0.50             # 上限 pass 强制合并的余弦下限：低于此值视为不同人，永不强并
+    max_faces_per_person: int = 3             # 同一视频同一人最多保留面容数（0 = 不限制）
+    cap_merge_floor: float = 0.65             # 上限 pass 强制合并的余弦下限：低于此值视为不同人，永不强并
 
     # ---- R2：CLIP 第二意见（性别一致同意 + 侧脸剔除；模型由 scripts/export_clip_gender.py 生成） ----
     clip_enabled: bool = True                # 模型文件缺失时自动降级为仅 genderage（警告一次）
@@ -104,12 +106,14 @@ class Settings(BaseSettings):
 
     # ---- 聚合/训练 ----
     topk: int = 3                            # 视频综合分取 top-K 面容
-    auto_train_every: int = 30               # 自动训练触发的新增评分条数（R6.3 起为运行时设置的默认值）
 
     # ---- R6.3：自动化（默认关闭；WebUI 设置卡片可改，见 services/automation）----
     auto_scan_enabled: bool = False          # 每天定时自动扫描工作目录
     auto_scan_time: str = "03:00"            # 自动扫描每日触发时刻（HH:mm 本地时间，错过当天补跑一次）
+    prefer_isolated_training_pairs: bool = True  # 普通对比优先使用未进入盲标注的身份
     auto_process_enabled: bool = False       # 自动处理面容（发现 pending 视频即起处理链，与自动扫描联动）
+    db_auto_vacuum_enabled: bool = True      # 任务空闲且空闲页显著时自动收缩数据库
+    db_free_threshold_mb: int = 128          # 自动收缩的空闲页绝对阈值（另要求 ≥10% 总页）
 
     # ---- R6.3：外部视频/图片分析（services/analyzer，产物 data/analyze/{token}/）----
     analyze_keep: int = 20                   # 保留最近 N 个分析结果，超出自动清理

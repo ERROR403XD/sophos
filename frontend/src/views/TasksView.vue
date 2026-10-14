@@ -1,9 +1,9 @@
 <template>
-  <div style="max-width:900px; margin:0 auto">
-    <el-card shadow="never" style="margin-bottom:16px">
-      <template #header>工作目录</template>
+  <div class="tasks-workspace">
+    <el-card class="workdirs-panel" shadow="never" style="margin-bottom:16px">
+      <template #header><div class="card-heading"><AppIcon name="folder" /><span>工作目录</span></div></template>
       <div style="display:flex; gap:10px; margin-bottom:12px">
-        <el-input v-model="newDir" placeholder="输入视频目录绝对路径，如 E:\videos"
+        <el-input v-model="newDir" placeholder="视频目录绝对路径"
                   @keyup.enter="addDir" />
         <el-button type="primary" @click="addDir">添加</el-button>
       </div>
@@ -12,19 +12,19 @@
       <el-empty v-if="!workdirs.length" description="尚未添加工作目录" :image-size="60" />
     </el-card>
 
-    <el-card shadow="never" style="margin-bottom:16px">
-      <template #header>扫描与处理</template>
+    <el-card class="scan-panel" shadow="never" style="margin-bottom:16px">
+      <template #header><div class="card-heading"><AppIcon name="analyze" /><span>扫描与处理</span></div></template>
       <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center">
-        <el-button type="primary" :loading="starting" @click="runJob('/scan/start')">① 增量扫描目录</el-button>
-        <el-button type="success" :loading="starting" @click="runJob('/process/start')">② 处理面容</el-button>
+        <el-button type="primary" :loading="starting" @click="runJob('/scan/start')"><AppIcon name="analyze" />增量扫描</el-button>
+        <el-button type="success" :loading="starting" @click="runJob('/process/start')"><AppIcon name="blind" />处理面容</el-button>
       </div>
     </el-card>
 
-    <el-card shadow="never">
+    <el-card class="jobs-panel" shadow="never">
       <template #header>
         <div style="display:flex; justify-content:space-between; align-items:center">
-          <span>任务状态</span>
-          <el-button size="small" @click="loadJobs">手动刷新</el-button>
+          <span class="card-heading"><AppIcon name="tasks" />任务状态</span>
+          <el-button size="small" @click="loadJobs">刷新</el-button>
         </div>
       </template>
 
@@ -151,7 +151,7 @@ const jobs = ref([])
 const starting = ref(false)
 let timer = null
 
-const JOB_TYPE_NAMES = { scan: '扫描', process: '面容处理', train: '训练', analyze: '外部分析' }
+const JOB_TYPE_NAMES = { scan: '扫描', process: '面容处理', train: '训练', analyze: '外部分析', shadow_extract: 'Shadow 提取' }
 function jobTypeName(t) { return JOB_TYPE_NAMES[t] || t }
 
 // R6.1：结果/错误详情弹窗（列表内只留一行摘要，完整 JSON/错误栈点开看）

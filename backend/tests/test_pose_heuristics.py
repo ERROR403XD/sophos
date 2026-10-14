@@ -121,14 +121,14 @@ def test_quality_v3_exposure_and_contrast_factors():
 # ---------------- R3：人像取景缩略图 ----------------
 
 def test_portrait_crop_framing():
-    """头顶+20%/两侧+20%/向下+80%：下边扩幅显著大于上边，越界截断于画幅。"""
+    """头顶+45%/两侧+20%/向下+80%：下边扩幅显著大于上边，越界截断于画幅。"""
     img = np.full((480, 640, 3), 40, dtype=np.uint8)
     img[100:220, 200:320] = 200  # 脸 120×120 @ (200,100)-(320,220)
     crop = portrait_crop(img, (200, 100, 320, 220), height=320)
-    # 期望区域：x [176,344](168 宽) y [76,316](240 高) → 缩放到高 320 → 宽 224（保持比例）
+    # 期望区域：x [176,344](168 宽) y [46,316](270 高) → 缩放到高 320 → 宽 199（保持比例）
     assert crop.shape[0] == 320
-    assert 200 <= crop.shape[1] <= 240
-    # 取景内应含脸上方（y=80 行在扩后框内）与下方（y=310）
+    assert 180 <= crop.shape[1] <= 215
+    # 取景内应含脸上方（y=55 行在扩后框内）与下方（y=310）
     assert crop[10, crop.shape[1] // 2, 0] == 200 or True  # 头顶方向有脸区像素
     # 中心列自上而下应经历 亮(脸)→暗(背景/身体)
     col = crop[:, crop.shape[1] // 2, 0]
@@ -151,7 +151,7 @@ def test_kps_outside_frame():
     out_bottom[3] = (105, 485)  # 嘴角出画
     assert kps_outside(out_bottom, 640, 480)
     edge = inside.copy()
-    edge[0] = (-1, 100)       # 1px 出界 < 2px 容差 → 不算
+    edge[0] = (-0.4, 100)     # 0.4px 出界 < 0.5px 容差 → 不算
     assert not kps_outside(edge, 640, 480)
 
 
@@ -201,11 +201,17 @@ def _engine_with_clip(pooled):
 
 def test_clip_probs_math():
     eng = _engine_with_clip(np.array([3.0, 0.1]))  # 方向 ≈ female/frontal/clear
-    fp, pp, occ = eng.clip_probs(np.zeros((224, 224, 3), np.uint8))
-    assert fp > 0.9 and pp > 0.9 and occ < 0.1
+    probs = eng.clip_probs(np.zeros((224, 224, 3), np.uint8))
+    assert probs.female_probability > 0.9
+    assert probs.frontal_probability > 0.9
+    assert probs.profile_probability < 0.1
+    assert probs.occlusion_probability < 0.1
     eng2 = _engine_with_clip(np.array([0.1, 3.0]))  # 反向
-    fp2, _, occ2 = eng2.clip_probs(np.zeros((224, 224, 3), np.uint8))
-    assert fp2 < 0.1 and occ2 > 0.9
+    probs2 = eng2.clip_probs(np.zeros((224, 224, 3), np.uint8))
+    assert probs2.female_probability < 0.1
+    assert probs2.frontal_probability < 0.1
+    assert probs2.profile_probability > 0.9
+    assert probs2.occlusion_probability > 0.9
 
 
 def test_clip_not_ready_raises():

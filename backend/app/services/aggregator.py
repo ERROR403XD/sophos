@@ -20,8 +20,10 @@ QUALITY_FLOOR = 0.35  # 代表帧质量下限（低于此且样本数<2 的面�
 
 
 def eligible_scores(session: Session, video_id: int,
-                    active_model: str | None = None) -> list[tuple[FaceIdentity, FaceScore, float]]:
-    """返回 [(identity, score_row, rep_quality)]，按分高低排序后的合格面容。"""
+                    active_model: str | None = None) -> tuple[
+        list[tuple[FaceIdentity, FaceScore, float]],
+        list[tuple[FaceIdentity, FaceScore, float]]]:
+    """返回基础分与有效个人分各自排序后的合格面容。"""
     rows = session.execute(
         select(FaceIdentity, FaceScore, Face.quality_score)
         .join(FaceScore, FaceScore.identity_id == FaceIdentity.id)
@@ -34,15 +36,16 @@ def eligible_scores(session: Session, video_id: int,
         if score.base_score is not None
         and (identity.n_samples >= 2 or (quality or 0.0) >= QUALITY_FLOOR)
     ]
-    def rank_score(row):
-        _, score, _ = row
+    base_rows = list(eligible)
+    personal_rows = [
+        (identity, score, quality) for identity, score, quality in eligible
         if (active_model and score.pers_model_version == active_model
-                and score.personalized_score is not None):
-            return score.personalized_score
-        return score.base_score or 0.0
-
-    eligible.sort(key=rank_score, reverse=True)
-    return eligible
+            and score.personalized_score is not None)
+    ]
+    base_rows.sort(key=lambda row: row[1].base_score or 0.0, reverse=True)
+    personal_rows.sort(
+        key=lambda row: row[1].personalized_score, reverse=True)
+    return base_rows, personal_rows
 
 
 def _active_model(session: Session) -> str | None:
@@ -52,9 +55,10 @@ def _active_model(session: Session) -> str | None:
     if kv is None:
         return None
     try:
-        return json.loads(kv.value)
+        active_model = json.loads(kv.value)
     except ValueError:
         return None
+    return active_model if isinstance(active_model, str) else None
 
 
 def recompute_video(session: Session, video_id: int, commit: bool = True) -> dict | None:
@@ -64,24 +68,29 @@ def recompute_video(session: Session, video_id: int, commit: bool = True) -> dic
     R5 大规模：数万视频逐条提交在网络盘上是分钟级放大）。
     """
     active_model = _active_model(session)
-    eligible = eligible_scores(session, video_id, active_model)
+    base_eligible, personal_eligible = eligible_scores(
+        session, video_id, active_model)
     topk = max(1, settings.topk)
-    picked = eligible[:topk]
+    picked = personal_eligible[:topk]
+    base_picked = base_eligible[:topk]
 
-    base_vals = [score.base_score for _, score, _ in picked]
+    base_vals = [score.base_score for _, score, _ in base_picked]
     base_final = round(sum(base_vals) / len(base_vals), 2) if base_vals else None
-    pers_vals = [score.personalized_score for _, score, _ in picked
-                 if (active_model and score.pers_model_version == active_model
-                     and score.personalized_score is not None)]
+    pers_vals = [score.personalized_score for _, score, _ in picked]
     pers_final = round(sum(pers_vals) / len(pers_vals), 2) if pers_vals else None
 
-    final = pers_final if (pers_final is not None and active_model) else base_final
+    personal_complete = len(personal_eligible) == len(base_eligible)
+    personal_usable = (pers_final is not None and active_model
+                       and personal_complete)
+    final = (pers_final if (pers_final is not None and active_model
+                            and personal_complete) else base_final)
+    detail_rows = picked if personal_usable else base_picked
 
     detail = [
         {"identity_id": identity.id, "base_score": score.base_score,
          "personalized_score": score.personalized_score,
          "n_samples": identity.n_samples}
-        for identity, score, _ in picked
+        for identity, score, _ in detail_rows
     ]
     row = session.get(VideoScore, video_id)
     if row is None:
@@ -90,15 +99,15 @@ def recompute_video(session: Session, video_id: int, commit: bool = True) -> dic
     row.final_score = final
     row.base_final = base_final
     row.personalized_final = pers_final
-    row.identity_count = len(eligible)
+    row.identity_count = len(base_eligible)
     row.topk_detail = json.dumps(detail, ensure_ascii=False)
     row.score_model_version = (
-        f"pers:{active_model}" if (pers_final is not None and active_model)
-        else f"base:{picked[0][1].base_model_version if picked else 'none'}")
+        f"pers:{active_model}" if personal_usable
+            else f"base:{base_picked[0][1].base_model_version if base_picked else 'none'}")
     if commit:
         session.commit()
     return {"final": final, "base": base_final, "personalized": pers_final,
-            "eligible": len(eligible)}
+            "eligible": len(base_eligible), "scored": len(personal_eligible)}
 
 
 def recompute_all(session: Session, chunk_size: int = 500,

@@ -128,38 +128,21 @@ def _reset_video_faces(session: Session, video_id: int, *,
                        force_refresh: bool = False) -> None:
     """幂等：重处理前删除该视频的派生数据。
 
-    默认存在用户评分/对比时拒绝（保护人工数据）；force_refresh=True 时删除指向
-    旧 identity 的派生评分/对比记录（历史 UserRating/PairComparison 无法自动
-    映射到新 identity），训练模型文件本身保持不变。
+    存在用户评分/对比时一律拒绝（保护人工数据）。force_refresh 只用于批处理
+    预检：入口应跳过有反馈视频，而不是把旧反馈映射或删除后重建。
     """
+    # 保护检查和删除使用同一写事务。
+    session.execute(update(FaceIdentity).where(FaceIdentity.video_id == video_id)
+                    .values(id=FaceIdentity.id, updated_at=FaceIdentity.updated_at))
     identity_ids = session.execute(
         select(FaceIdentity.id).where(FaceIdentity.video_id == video_id)
     ).scalars().all()
     if identity_ids:
-        rated = session.execute(
-            select(UserRating.id).where(UserRating.identity_id.in_(identity_ids)).limit(1)
-        ).scalar_one_or_none()
-        compared_as_winner = session.execute(
-            select(PairComparison.id).where(
-                PairComparison.winner_identity_id.in_(identity_ids)).limit(1)
-        ).scalar_one_or_none()
-        compared_as_loser = session.execute(
-            select(PairComparison.id).where(
-                PairComparison.loser_identity_id.in_(identity_ids)).limit(1)
-        ).scalar_one_or_none()
-        has_feedback = (rated is not None or compared_as_winner is not None
-                        or compared_as_loser is not None)
-        if has_feedback and not force_refresh:
-            raise RuntimeError("video has user ratings; refusing auto-reprocess "
-                               "(manual reset required)")
+        from app.services.feedback_protection import protected_video_ids
+        if protected_video_ids(session, [video_id]):
+            raise RuntimeError("video has user ratings or blind annotations; refusing auto-reprocess"
+                               "; force_refresh cannot delete user feedback")
         session.execute(delete(FaceScore).where(FaceScore.identity_id.in_(identity_ids)))
-        if has_feedback:
-            session.execute(delete(PairComparison).where(
-                PairComparison.winner_identity_id.in_(identity_ids)))
-            session.execute(delete(PairComparison).where(
-                PairComparison.loser_identity_id.in_(identity_ids)))
-            session.execute(delete(UserRating).where(
-                UserRating.identity_id.in_(identity_ids)))
         # R5：同步清理缩略图（旧实现遗留孤儿文件——大库下无限累积）
         for iid in identity_ids:
             thumbs.remove_thumb(iid)
@@ -180,21 +163,22 @@ def _is_clean(s: FaceSample) -> bool:
 
 
 def _sample_rank(s: FaceSample) -> tuple[int, int, float, float]:
-    """组内排序键：干净优先 → 姿态正面优先（frontal>near>side）→ 同档内
-    |yaw| 更小者（更正脸）优先 → 质量降序。R12（ADR-033）。
+    """组内排序键：干净优先 → 姿态档优先 → 档内综合质量分降序。
 
-    R12 之前同档位内只比质量：15° 与 44° 的两个 "near" 样本可能因质量分
-    微弱差距选出明显更侧的脸（用户反馈"有更好正脸帧却截取了不太好的面容"
-    的成因之一）。pose_yaw 由 headpose/启发式给出，产生样本时必有值；
-    外部构造的测试样本无 yaw 时按 0 处理（退回旧序）。
+    综合分 = 0.75×质量 + 0.25×姿态余量（45° 内线性衰减）。这样 15° 清晰帧
+    可以胜过 3° 模糊帧，但 44° 明显侧脸不会仅因质量分压过近正面帧；yaw 仅作
+    综合分并列时的稳定次键。外部构造样本缺 yaw 时按 0 处理。
 
     rep 优选（P3/3c）与 mean_embedding 修剪（P3/3b）共用：同 identity 有正面
     清晰样本时绝不选模糊侧面做代表（直接影响缩略图与 base_score 输入）。
     """
+    yaw = abs(s.pose_yaw or 0.0)
+    pose_margin = max(0.0, 1.0 - yaw / 45.0)
+    quality = s.quality_score or 0.0
+    composite = 0.75 * quality + 0.25 * pose_margin
     return (0 if _is_clean(s) else 1,
             _POSE_RANK.get(s.pose_class or "", 3),
-            abs(s.pose_yaw or 0.0),
-            -(s.quality_score or 0.0))
+            -composite, yaw)
 
 
 def _needs_phase_resample(groups: list[list[int]], samples: list[FaceSample]) -> bool:
@@ -208,10 +192,71 @@ def _needs_phase_resample(groups: list[list[int]], samples: list[FaceSample]) ->
         if len(group) == 1:
             return True
         rep = samples[min(group, key=lambda idx: _sample_rank(samples[idx]))]
+        rep_composite = -_sample_rank(rep)[2]
         if (not _is_clean(rep) or rep.pose_class != "frontal"
-                or (rep.quality_score or 0.0) < settings.min_quality + 0.10):
+                or rep_composite < settings.min_quality + 0.40):
             return True
     return False
+
+
+def _is_strong_frontal(s: FaceSample) -> bool:
+    return (_is_clean(s) and s.pose_class == "frontal"
+            and (s.quality_score or 0.0) >= settings.min_quality + 0.10)
+
+
+def _needs_rare_frontal_resample(samples: list[FaceSample]) -> bool:
+    """优质正脸占比过低时补采两个四分位相位，覆盖短暂出现的完整正脸。"""
+    if not samples:
+        return False
+    strong = sum(_is_strong_frontal(s) for s in samples)
+    return strong / len(samples) < settings.rare_frontal_ratio
+
+
+def _collect_phase_samples(video: Video, frames_dir: Path, samples: list[FaceSample],
+                           engine, scorer, session: Session, job, set_detail,
+                           offsets: tuple[float, ...]) -> int:
+    collected = 0
+    for offset in offsets:
+        phase_label = f"{int(offset * 4)}/4"
+        if set_detail is not None:
+            set_detail(f"{video.filename} {phase_label} 相位补采样中…", force=True)
+        phase_dir = frames_dir / f"phase-{int(offset * 1000)}"
+        try:
+            phase_frames = frame_sampler.sample_frames(
+                video.path, phase_dir,
+                interval_sec=settings.sample_interval_sec,
+                ffmpeg_exe=settings.ffmpeg_exe,
+                start_sec=settings.sample_interval_sec * offset)
+            for i, frame_path in enumerate(phase_frames):
+                if job is not None:
+                    check_point(session, job)
+                data = np.fromfile(str(frame_path), dtype=np.uint8)
+                img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+                if img is None:
+                    continue
+                frame_samples = engine.process_frame(
+                    img,
+                    timestamp_sec=(settings.sample_interval_sec * offset
+                                   + i * settings.sample_interval_sec),
+                    det_thresh=settings.det_threshold,
+                    min_face=settings.min_face_size,
+                    min_quality=settings.min_quality,
+                    max_yaw_deg=settings.max_yaw_deg,
+                    max_pitch_deg=settings.max_pitch_deg,
+                    clip_profile_max=settings.clip_profile_max,
+                    source_frame=str(frame_path))
+                if scorer is not None:
+                    for sample in frame_samples:
+                        try:
+                            sample.base_score = scorer.score(img, sample.bbox)
+                        except ValueError:
+                            pass
+                collected += len(frame_samples)
+                samples.extend(frame_samples)
+        except RuntimeError as exc:
+            log.warning("video %s phase %s resampling skipped: %s",
+                        video.id, offset, exc)
+    return collected
 
 
 def _gender_filter_detailed(groups: list[list[int]], samples: list[FaceSample]
@@ -266,8 +311,8 @@ def _rescue_group(rejected: list[dict], samples: list[FaceSample]) -> list[list[
 
     用户语义（宁缺毋滥的两面）：面容库不为凑数保留低质量面容，但一个
     明明有女性出镜的视频也不应因门控边际误判而颗粒无收。规则：
-    - 证据下限：被拒 cluster 的 fp 均值 ≥ RESCUE_FEMALE_MIN，且 CLIP 女性均值
-      ≥ RESCUE_FEMALE_MIN（CLIP 可用时）——双模型各过半，纯男性视频仍为 0；
+    - 证据下限：以 CLIP 为优先女性证据，模型缺失时回退 face-only；纯男性
+      证据仍为 0；两模型完全相反时降级保最优待复查；
     - 质量下限：rep（组内最优样本）质量 ≥ min_quality × RESCUE_QUALITY_RATIO，
       且 rep 非侧脸（与 allow_side_rep=false 的主链口径一致）；
     - 只保质量最优的 1 个 cluster（不凑数）；全遮挡组不保底。
@@ -275,9 +320,9 @@ def _rescue_group(rejected: list[dict], samples: list[FaceSample]) -> list[list[
     best: tuple[tuple, list[int]] | None = None
     for item in rejected:
         group = item["group"]
-        if item["mean_fp"] < RESCUE_FEMALE_MIN:
-            continue
-        if item["clip_mean"] is not None and item["clip_mean"] < RESCUE_FEMALE_MIN:
+        female_evidence = (item["clip_mean"] if item["clip_mean"] is not None
+                           else item["mean_fp"])
+        if female_evidence < RESCUE_FEMALE_MIN:
             continue
         ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))
         rep = samples[ranked[0]]
@@ -289,7 +334,10 @@ def _rescue_group(rejected: list[dict], samples: list[FaceSample]) -> list[list[
         clean = [idx for idx in ranked if _is_clean(samples[idx])]
         if not clean:
             continue  # 全遮挡：进库也会被置空 embedding，无个性化价值
-        key = (_POSE_RANK.get(rep.pose_class or "", 3), -q)
+        clip_disagreement = (item["clip_mean"] is not None
+                             and item["mean_fp"] < RESCUE_FEMALE_MIN)
+        key = (clip_disagreement,
+               _POSE_RANK.get(rep.pose_class or "", 3), -q)
         if best is None or key < best[0]:
             best = (key, group)
     return [best[1]] if best else []
@@ -313,16 +361,21 @@ def _persist_groups(session: Session, video: Video,
     scorer = get_scorer()
     for group in groups:
         ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))
+        clean = [idx for idx in ranked if _is_clean(samples[idx])]
+        if not clean:
+            continue
         # R2：rep 已是组内最优（干净>正面>清晰）；rep 仍为侧脸 → 整组不入评分库
         #（用户验收反馈"侧脸不入"；组内不可能存在更正面的样本被丢）
         if (not settings.allow_side_rep
                 and _POSE_RANK.get(samples[ranked[0]].pose_class or "", 3) >= 2):
             continue
+        if (settings.require_frontal_rep
+                and samples[ranked[0]].pose_class != "frontal"):
+            continue
         identity = FaceIdentity(video_id=video.id, n_samples=len(group))
         session.add(identity)
         session.flush()
 
-        clean = [idx for idx in ranked if _is_clean(samples[idx])]
         identity.female_prob_mean = round(
             float(np.mean([samples[i].female_prob for i in group])), 4)  # R1(P1)
         clip_fps = [samples[i].clip_female_prob for i in group]
@@ -443,50 +496,27 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
         if samples:
             initial_groups = cluster_embeddings(
                 np.stack([s.embedding for s in samples]),
-                threshold=settings.cluster_threshold)
+                threshold=settings.cluster_threshold,
+                sample_timestamps=[s.timestamp_sec for s in samples],
+                cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
             if (settings.phase_resample_enabled
                     and len(frames) <= settings.phase_resample_max_frames
                     and _needs_phase_resample(initial_groups, samples)):
-                if set_detail is not None:
-                    set_detail(f"{video.filename} 相位补采样中…", force=True)
-                phase_dir = frames_dir / "phase"
-                try:
-                    phase_frames = frame_sampler.sample_frames(
-                        video.path, phase_dir,
-                        interval_sec=settings.sample_interval_sec,
-                        ffmpeg_exe=settings.ffmpeg_exe,
-                        start_sec=settings.sample_interval_sec / 2)
-                    for i, frame_path in enumerate(phase_frames):
-                        if job is not None:
-                            check_point(session, job)
-                        data = np.fromfile(str(frame_path), dtype=np.uint8)
-                        img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-                        if img is None:
-                            continue
-                        frame_samples = engine.process_frame(
-                            img,
-                            timestamp_sec=(settings.sample_interval_sec / 2
-                                           + i * settings.sample_interval_sec),
-                            det_thresh=settings.det_threshold,
-                            min_face=settings.min_face_size,
-                            min_quality=settings.min_quality,
-                            max_yaw_deg=settings.max_yaw_deg,
-                            max_pitch_deg=settings.max_pitch_deg,
-                            clip_profile_max=settings.clip_profile_max,
-                            source_frame=str(frame_path))
-                        if scorer is not None:
-                            for s in frame_samples:
-                                try:
-                                    s.base_score = scorer.score(img, s.bbox)
-                                except ValueError:
-                                    pass
-                        phase_samples += len(frame_samples)
-                        samples.extend(frame_samples)
-                except RuntimeError as exc:
-                    log.warning("video %s phase resampling skipped: %s", video.id, exc)
+                phase_samples += _collect_phase_samples(
+                    video, frames_dir, samples, engine, scorer, session, job,
+                    set_detail, (0.5,))
+            if (settings.phase_resample_enabled
+                    and len(frames) <= settings.phase_resample_max_frames
+                    and _needs_rare_frontal_resample(samples)):
+                phase_samples += _collect_phase_samples(
+                    video, frames_dir, samples, engine, scorer, session, job,
+                    set_detail, (0.25, 0.75))
             embs = np.stack([s.embedding for s in samples])
             # R1 流水线顺序（ADR-014）：聚类 → 性别裁决 → 合并 pass → 修剪/入库
-            groups = cluster_embeddings(embs, threshold=settings.cluster_threshold)
+            groups = cluster_embeddings(
+                embs, threshold=settings.cluster_threshold,
+                sample_timestamps=[s.timestamp_sec for s in samples],
+                cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
             n_after_cluster = len(groups)
             # R6：性别裁决同时记下被拒 cluster 的证据（全部被拒时供保底复核）
             groups, rejected_by_gender = _gender_filter_detailed(groups, samples)
@@ -706,7 +736,9 @@ def activate_handler(session: Session, job: Job, params: dict) -> None:
 
     info = personalizer.activate(session, settings.final_models_dir(), version,
                                  apply_progress=apply_cb,
-                                 aggregate_progress=agg_cb)
+                                 aggregate_progress=agg_cb,
+                                 evaluation_run_id=params["evaluation_run_id"],
+                                 model_hash=params["model_hash"])
     set_detail(f"已启用 {version}", force=True)
     job.result = json.dumps(info, ensure_ascii=False)
 
@@ -733,6 +765,86 @@ def deactivate_handler(session: Session, job: Job, params: dict) -> None:
     job.result = json.dumps({"videos_recomputed": n}, ensure_ascii=False)
 
 
+def shadow_extract_handler(session: Session, job: Job, params: dict) -> None:
+    """S2：生成 shadow extraction，不改变现行 video/face/identity 结果。"""
+    from app.services import shadow_extraction
+    execute_run = shadow_extraction.execute_run
+
+    run = session.get(shadow_extraction.ExtractionRun, int(params["run_id"]))
+    if run is None:
+        raise LookupError(f"shadow extraction run {params['run_id']} not found")
+    if run.status == "ready":
+        job.result = run.result_summary
+        return
+    job.total = 1
+    job.done = 0
+    session.commit()
+    set_detail = make_detail_updater(session, job)
+    def shadow_detail(text: str, **kwargs) -> None:
+        set_detail(text, force=True)
+
+    result = execute_run(session, run, get_face_engine(), job=job,
+                         detail=shadow_detail)
+    job.done = 1
+    job.result = json.dumps({"run_id": run.id, **result}, ensure_ascii=False)
+
+
+def shadow_score_handler(session: Session, job: Job, params: dict) -> None:
+    """S3：为 shadow generation 生成基础评分缓存，不影响现行评分。"""
+    from app.services import shadow_scores
+
+    run = session.get(shadow_scores.ShadowScoreRun, int(params["run_id"]))
+    if run is None:
+        raise LookupError(f"shadow score run {params['run_id']} not found")
+    if run.status == "ready":
+        job.result = run.result_summary
+        return
+    scorer = get_scorer()
+    if scorer is None:
+        raise FileNotFoundError("beauty_scut.onnx missing")
+    job.total = 1
+    job.done = 0
+    session.commit()
+    set_detail = make_detail_updater(session, job)
+
+    def progress(done: int, total: int) -> None:
+        job.done = done
+        job.total = total
+        set_detail(f"Shadow 基础评分：{done}/{total} 个观察帧")
+
+    result = shadow_scores.execute_run(session, run, scorer, progress=progress)
+    job.done = job.total = max(1, result["observations"])
+    job.result = json.dumps({"score_run_id": run.id, **result},
+                            ensure_ascii=False)
+
+
+def feature_cache_handler(session: Session, job: Job, params: dict) -> None:
+    """S4：构建冻结 SCUT penultimate 特征缓存。"""
+    from app.services import feature_cache
+
+    run = session.get(feature_cache.FeatureCacheRun, int(params["run_id"]))
+    if run is None:
+        raise LookupError(f"feature cache run {params['run_id']} not found")
+    model_path = settings.final_models_dir() / "beauty_scut_penultimate512.onnx"
+    if not model_path.is_file():
+        raise FileNotFoundError("beauty_scut.onnx missing")
+    scorer = feature_cache.PenultimateScorer(model_path)
+    job.total = max(1, run.expected_identities)
+    job.done = run.cached_identities
+    session.commit()
+    set_detail = make_detail_updater(session, job)
+
+    def progress(done: int, total: int) -> None:
+        job.done = done
+        job.total = total
+        set_detail(f"SCUT 中间特征：{done}/{total} 个面容")
+
+    result = feature_cache.execute_run(session, run, scorer, progress=progress)
+    job.done = job.total = max(1, result["identities"])
+    job.result = json.dumps({"feature_cache_run_id": run.id, **result},
+                            ensure_ascii=False)
+
+
 def register_all() -> None:
     register_handler("scan", scan_handler)
     register_handler("process", process_handler)
@@ -740,3 +852,6 @@ def register_all() -> None:
     register_handler("analyze", analyze_handler)
     register_handler("activate", activate_handler)
     register_handler("deactivate", deactivate_handler)
+    register_handler("shadow_extract", shadow_extract_handler)
+    register_handler("shadow_score", shadow_score_handler)
+    register_handler("feature_cache", feature_cache_handler)

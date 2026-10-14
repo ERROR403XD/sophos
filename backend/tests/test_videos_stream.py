@@ -142,6 +142,23 @@ def test_stream_mode_field_in_list(client, db, tmp_path):
     assert row["dir_path"] == str(mkv.parent)
 
 
+def test_missing_source_is_not_playable_mode(client, db, tmp_path):
+    """源文件缺失时列表/详情必须显式 missing，不能诱导播放器先直出再转码。"""
+    mp4 = tmp_path / "missing.mp4"
+    mp4.write_bytes(b"z" * 16)
+    video = _add_video(db, mp4, "missing.mp4", 16)
+    video.vcodec, video.acodec, video.container = "h264", "aac", "mp4"
+    mp4.unlink()
+    video.status = "missing"
+    db.add(video)
+    db.commit()
+
+    for body in (client.get("/api/videos").json()["items"],
+                 [client.get(f"/api/videos/{video.id}").json()]):
+        row = next(item for item in body if item["id"] == video.id)
+        assert row["stream_mode"] == "missing"
+
+
 # ---------------- R4(P3)：stream_url 契约 + 错误分型 + 路由优先级（ADR-020） ----------------
 
 def test_stream_url_in_list_and_detail(client, db, video_file):
