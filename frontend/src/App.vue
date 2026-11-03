@@ -75,18 +75,18 @@ import { login, probeAuth } from './api'
 
 const TABS = [
   { name: 'rate', label: '评分', icon: '⭐', comp: RateView },
-  { name: 'pair', label: '对比', icon: '⚖️', comp: PairView },
-  { name: 'blind', label: '盲标注', icon: '🫥', comp: BlindView },
+  { name: 'pair', label: '日常偏好', icon: '⚖️', comp: PairView },
+  { name: 'blind', label: '历史回归', icon: '🫥', comp: BlindView },
   { name: 'videos', label: '视频库', icon: '🎬', comp: VideosView },
   { name: 'analyze', label: '分析', icon: '🔍', comp: AnalyzeView },
-  { name: 'train', label: '训练', icon: '🧠', comp: TrainView },
+  { name: 'train', label: '更新', icon: '🧠', comp: TrainView },
   { name: 'shadow', label: '对照', icon: '🌗', comp: ShadowView },
   { name: 'tasks', label: '任务', icon: '📋', comp: TasksView },
   { name: 'settings', label: '设置', icon: '⚙️', comp: SettingsView },
 ]
 
 const storedTab = sessionStorage.getItem('sophos.activeTab')
-const tab = ref(TABS.some(t => t.name === storedTab) ? storedTab : 'rate')
+const tab = ref(TABS.some(t => t.name === storedTab) ? storedTab : 'pair')
 const activeComp = computed(() => TABS.find(t => t.name === tab.value)?.comp)
 
 const menuOpen = ref(false)

@@ -1,5 +1,5 @@
 <template>
-  <el-drawer v-model="visible" title="盲标注 · 本片面容预览" :size="ui.isMobile ? '100%' : '560px'" class="blind-preview-drawer">
+  <el-drawer v-model="visible" title="无评分 · 本片面容预览" :size="ui.isMobile ? '100%' : '560px'" class="blind-preview-drawer">
     <p>仅预览面容和视频，关闭后继续选择。</p>
     <el-skeleton v-if="loading && !items.length" :rows="4" animated />
     <div class="blind-preview-grid">
@@ -21,10 +21,11 @@ import { ui } from '../ui'
 import PlayerDialog from './PlayerDialog.vue'
 const visible = ref(false), loading = ref(false), items = ref([]), hasMore = ref(false)
 const player = ref(null)
-let pairId, side, page, generation = 0
-async function open(id, selectedSide) {
+let endpoint, page, generation = 0
+async function open(id, selectedSide, previewEndpoint = null) {
   generation++
-  pairId = id; side = selectedSide; page = 1
+  endpoint = previewEndpoint || `/blind/pairs/${id}/preview/${selectedSide}`
+  page = 1
   items.value = []; hasMore.value = false; visible.value = true
   await load()
 }
@@ -32,7 +33,7 @@ async function load() {
   const current = generation
   loading.value = true
   try {
-    const response = await api.get(`/blind/pairs/${pairId}/preview/${side}`, { params: { page } })
+    const response = await api.get(endpoint, { params: { page } })
     if (current !== generation) return
     items.value.push(...response.data.items)
     hasMore.value = response.data.has_more

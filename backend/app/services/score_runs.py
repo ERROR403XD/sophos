@@ -7,7 +7,6 @@ import math
 import time
 from pathlib import Path
 
-import numpy as np
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -23,11 +22,11 @@ from app.db.models import (
     VideoScore,
     VideoScoreRun,
 )
-from app.services import personalizer
+from app.services import personalizer, scoring_inputs
 from app.services.aggregator import QUALITY_FLOOR
 
 ACTIVE_RUN_KEY = "active_score_run_id"
-AGGREGATION_VERSION = "base-personal-independent-topk-v2"
+AGGREGATION_VERSION = "complete-personal-independent-topk-v3"
 RANKING_VERSION = "average-rank-percentile-v2"
 LEGACY_AGGREGATION_VERSION = "legacy-direct-fields-v1"
 LEGACY_RANKING_VERSION = "legacy-published-values-v1"
@@ -108,27 +107,22 @@ def build_score_run(session: Session, models_dir: Path, version: str, *,
 
     try:
         rows = session.execute(
-            select(FaceIdentity.id, FaceIdentity.mean_embedding,
-                   FaceScore.base_score, Face.quality_score)
+            select(FaceIdentity, FaceScore, Face.quality_score)
             .outerjoin(FaceScore, FaceScore.identity_id == FaceIdentity.id)
             .outerjoin(Face, Face.id == FaceIdentity.rep_face_id)
             .where(FaceIdentity.mean_embedding.is_not(None))
             .order_by(FaceIdentity.id)).all()
         ids: list[int] = []
         raws: list[float] = []
-        for identity_id, embedding, base_score, quality in rows:
-            base = (base_score if base_score is not None else 50.0) / 100.0
-            feature = np.concatenate([
-                np.frombuffer(embedding, dtype=np.float32),
-                np.array([base, quality if quality is not None else 0.0],
-                         dtype=np.float32)])
-            normalized = np.clip(
-                (feature - model["x_mean"]) / model["x_std"], -10.0, 10.0)
-            raw = float(model["w"] @ normalized + model["b"])
-            if not math.isfinite(raw):
-                raise ValueError(f"non-finite raw score for identity {identity_id}")
-            ids.append(identity_id)
+        revisions: list[str] = []
+        for identity, score, quality in rows:
+            feature = scoring_inputs.feature(identity, score, quality, len(model["w"]))
+            if feature is None:
+                raise ValueError(f"invalid features for identity {identity.id}")
+            raw = scoring_inputs.predict(model, feature)
+            ids.append(identity.id)
             raws.append(raw)
+            revisions.append(scoring_inputs.revision(identity, score, quality))
         if len(ids) != expected_identities:
             raise ValueError("identity object set changed during building")
         if set(ids) != expected_identity_ids:
@@ -138,8 +132,9 @@ def build_score_run(session: Session, models_dir: Path, version: str, *,
             end = start + CHUNK_SIZE
             session.execute(sqlite_insert(IdentityScoreRun).values([
                 {"run_id": run.id, "identity_id": identity_id,
-                 "raw_score": raw, "score": float(score)}
-                for identity_id, raw, score in zip(ids[start:end], raws[start:end], scores[start:end])]))
+                 "raw_score": raw, "score": float(score), "input_revision": input_revision}
+                for identity_id, raw, score, input_revision in zip(
+                    ids[start:end], raws[start:end], scores[start:end], revisions[start:end])]))
             session.commit()
         _validate_identity_run(session, run)
         if _expected_identity_ids(session) != expected_identity_ids:
@@ -222,7 +217,9 @@ def _build_video_results(session: Session, run: ScoreRun) -> None:
                               if personal_values else None)
         personal_complete = len(personal_rows) == len(base_rows)
         personal_usable = personalized_final is not None and personal_complete
-        final = personalized_final if personal_usable else base_final
+        final = personalized_final if personal_usable else None
+        if not personal_usable:
+            personalized_final = None
         detail_rows = personal_picked if personal_usable else base_picked
         detail = [
             {"identity_id": identity.id, "base_score": score.base_score,
@@ -307,7 +304,8 @@ def deactivate_active_run(session: Session) -> ScoreRun | None:
     _set_active_pers_model(session, None)
     _set_active_run(session, None)
     session.execute(update(FaceScore).values(
-        personalized_score=None, pers_model_version=None))
+        personalized_score=None, pers_model_version=None,
+        pers_run_id=None, pers_input_revision=None))
     session.flush()
     video_ids = session.execute(
         select(FaceIdentity.video_id).distinct()
@@ -374,7 +372,7 @@ def build_legacy_run(session: Session) -> ScoreRun | None:
 
 
 def materialize_run(session: Session, run_id: int,
-                    expected_previous_run: int | None = None, before_publish=None) -> ScoreRun:
+                    expected_previous_run: int | None = None, before_publish=None, after_publish=None) -> ScoreRun:
     # SQLite 先取得写锁，再检查和发布，避免检查与写入间发生并发修改。
     session.execute(update(KVSetting).where(KVSetting.key == ACTIVE_RUN_KEY)
                     .values(value=KVSetting.value, updated_at=KVSetting.updated_at))
@@ -390,7 +388,7 @@ def materialize_run(session: Session, run_id: int,
         raise ValueError("score run input revision is stale")
 
     identity_rows = session.execute(
-        select(IdentityScoreRun.identity_id, IdentityScoreRun.score)
+        select(IdentityScoreRun.identity_id, IdentityScoreRun.score, IdentityScoreRun.input_revision)
         .where(IdentityScoreRun.run_id == run_id)).all()
     video_rows = session.execute(
         select(VideoScoreRun).where(VideoScoreRun.run_id == run_id)).scalars().all()
@@ -406,17 +404,21 @@ def materialize_run(session: Session, run_id: int,
     run.activated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     session.execute(update(FaceScore).values(
-        personalized_score=None, pers_model_version=None))
+        personalized_score=None, pers_model_version=None,
+        pers_run_id=None, pers_input_revision=None))
     for start in range(0, len(identity_rows), CHUNK_SIZE):
         chunk = identity_rows[start:start + CHUNK_SIZE]
         stmt = sqlite_insert(FaceScore).values([
             {"identity_id": identity_id, "personalized_score": score,
-             "pers_model_version": run.model_version}
-            for identity_id, score in chunk])
+             "pers_model_version": run.model_version, "pers_run_id": run.id,
+             "pers_input_revision": input_revision}
+            for identity_id, score, input_revision in chunk])
         stmt = stmt.on_conflict_do_update(
             index_elements=[FaceScore.identity_id],
             set_={"personalized_score": stmt.excluded.personalized_score,
-                  "pers_model_version": stmt.excluded.pers_model_version})
+                  "pers_model_version": stmt.excluded.pers_model_version,
+                  "pers_run_id": stmt.excluded.pers_run_id,
+                  "pers_input_revision": stmt.excluded.pers_input_revision})
         session.execute(stmt)
 
     for video in video_rows:
@@ -430,18 +432,67 @@ def materialize_run(session: Session, run_id: int,
         current.personalized_final = video.personalized_final
         current.identity_count = video.eligible_count
         current.topk_detail = video.detail
-        if detail:
-            first = session.get(FaceScore, detail[0]["identity_id"])
-            base_version = first.base_model_version if first else "none"
-        else:
-            base_version = "none"
         source_model = (f"pers:{run.model_version}" if video.personalized_final is not None
                         and video.scored_count == video.eligible_count
-                        else f"base:{base_version}")
+                        else f"pending:{run.model_version}")
         current.score_model_version = f"{source_model}:run:{run.id}"
     session.execute(delete(VideoScore).where(
         VideoScore.video_id.not_in(authoritative_video_ids)))
     _set_active_pers_model(session, run.model_version)
     _set_active_run(session, run.id)
+    if after_publish is not None:
+        after_publish(run)
     session.commit()
     return run
+
+
+def restore_run(session: Session, models_dir: Path, run_id: int, *,
+                expected_previous_run: int | None) -> ScoreRun:
+    """恢复曾启用的发布参考；变化及新增对象保持待评分并由增量任务补齐。"""
+    try:
+        session.execute(update(KVSetting).where(KVSetting.key == ACTIVE_RUN_KEY)
+            .values(value=KVSetting.value, updated_at=KVSetting.updated_at))
+        session.expire_all()
+        if active_run_id(session) != expected_previous_run:
+            raise ValueError("active score run changed before restoration")
+        run = session.get(ScoreRun, run_id)
+        if (run is None or run.status not in ("ready", "active") or not run.activated_at
+                or not run.model_version or not run.model_hash):
+            raise ValueError("only a previously published model run can be restored")
+        model = personalizer._load(models_dir, run.model_version)
+        if model["model_hash"] != run.model_hash:
+            raise ValueError("published model hash changed")
+        from app.services import aggregator, incremental_scores
+        incremental_scores._reference(session, run)
+        snapshots = {row.identity_id: row for row in session.execute(
+            select(IdentityScoreRun).where(IdentityScoreRun.run_id == run_id)).scalars()}
+        for previous in session.execute(select(ScoreRun).where(ScoreRun.status == "active")).scalars():
+            previous.status = "ready"
+        run.status = "active"
+        _set_active_pers_model(session, run.model_version)
+        _set_active_run(session, run.id)
+        rows = session.execute(select(FaceIdentity, FaceScore, Face.quality_score)
+            .outerjoin(FaceScore, FaceScore.identity_id == FaceIdentity.id)
+            .outerjoin(Face, Face.id == FaceIdentity.rep_face_id)).all()
+        video_ids = set()
+        for identity, score, quality in rows:
+            video_ids.add(identity.video_id)
+            snapshot = snapshots.get(identity.id)
+            if (snapshot is None or snapshot.input_revision is None
+                    or snapshot.input_revision != scoring_inputs.revision(identity, score, quality)):
+                continue
+            if score is None:
+                score = FaceScore(identity_id=identity.id)
+                session.add(score)
+            score.personalized_score = snapshot.score
+            score.pers_model_version = run.model_version
+            score.pers_run_id = run.id
+            score.pers_input_revision = snapshot.input_revision
+        session.flush()
+        for video_id in sorted(video_ids):
+            aggregator.recompute_video(session, video_id, commit=False)
+        session.commit()
+        return run
+    except Exception:
+        session.rollback()
+        raise

@@ -269,3 +269,35 @@ def test_persist_groups_uses_source_frame_for_thumb(db):
     ident = db.query(FaceIdentity).order_by(FaceIdentity.id.desc()).first()
     # 兜底路径不抛错且缩略图已写（aligned 兜底图）
     assert thumbs.thumb_path(ident.id).is_file()
+
+
+def test_persist_groups_keeps_exact_scoring_source_and_base_score(db, tmp_path):
+    import cv2
+    import numpy as np
+    from app.db.models import FaceScore, ScoringCrop
+    from app.services import scoring_crops
+    from app.services.scorer import preprocess_bgr_crop, preprocess_scoring_crop
+
+    video = Video(path="/synthetic-crop.mp4", filename="synthetic-crop.mp4", dir_path="/")
+    db.add(video)
+    db.commit()
+    sample = _mk_sample(0, .9, "frontal")
+    sample.base_score = 37.2
+    sample.bbox = (18.5, 20.4, 88.3, 107.5)
+    source = np.random.default_rng(19).integers(0, 256, (128, 128, 3), dtype=np.uint8)
+    source_path = tmp_path / "exact.png"
+    approximate = tmp_path / "approximate.png"
+    assert cv2.imwrite(str(source_path), source)
+    assert cv2.imwrite(str(approximate), np.zeros_like(source))
+    sample.source_frame = str(source_path)
+    assert pipeline._persist_groups(db, video, [sample], [[0]], [approximate]) == 1
+    db.commit()
+    crop = db.query(ScoringCrop).one()
+    np.testing.assert_array_equal(preprocess_scoring_crop(scoring_crops.load(crop)),
+                                  preprocess_bgr_crop(source, sample.bbox))
+    assert crop.source_kind == "decoded-source-frame-v1"
+    assert db.query(FaceScore).one().base_score == 37.2
+    sample.source_frame = None
+    assert pipeline._persist_groups(db, video, [sample], [[0]], [approximate]) == 1
+    db.commit()
+    assert db.query(ScoringCrop).count() == 1

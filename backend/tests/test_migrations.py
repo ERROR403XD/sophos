@@ -36,6 +36,11 @@ def old_schema_engine(tmp_path):
                 id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL,
                 n_samples INTEGER NOT NULL)
         """))
+        conn.execute(text("CREATE TABLE face_score (id INTEGER PRIMARY KEY, personalized_score REAL)"))
+        conn.execute(text("CREATE TABLE identity_score_run (run_id INTEGER, identity_id INTEGER)"))
+        conn.execute(text("CREATE TABLE preference_update (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE feature_cache_run (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE identity_feature_cache (id INTEGER PRIMARY KEY)"))
         for table in ("feedback_subject", "feedback_event",
                       "shadow_observation", "shadow_identity"):
             cols = ", ".join(col for col, _ in NEW_COLUMNS[table])
@@ -56,7 +61,7 @@ def test_migrations_add_missing_columns(old_schema_engine):
             "feedback_subject", "feedback_event", "shadow_observation", "shadow_identity"))
     # S1 表由 create_all 创建，此处的列迁移只覆盖真实存在的旧表。
     assert added == (sum(len(cols) for cols in NEW_COLUMNS.values())
-                     - expected_s1_columns + 2)  # face(video_id, ts) 和 feedback_event(request_id) 索引
+                     - expected_s1_columns + 4)
     for table, cols in NEW_COLUMNS.items():
         assert set(c for c, _ in cols) <= _columns(old_schema_engine, table)
 

@@ -367,22 +367,14 @@ def test_train_api_flow(client, db, model_dir, training_data, monkeypatch):
 
     r = client.post("/api/train/activate/v1", json={
         "evaluation_run_id": evaluation.id})
-    assert r.status_code == 202
-    activate_job_id = r.json()["job"]["id"]
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        body = client.get(f"/api/jobs/{activate_job_id}").json()
-        if body["status"] in ("done", "failed"):
-            break
-        time.sleep(0.1)
-    assert body["status"] == "done", body.get("error")
+    assert r.status_code == 409
     status = client.get("/api/train/status").json()
-    assert status["active_version"] == "v1"
+    assert status["active_version"] is None
     versions = client.get("/api/train/versions").json()["versions"]
-    assert versions[0]["active"] is True
+    assert versions[0]["active"] is False
 
     items = client.get("/api/videos").json()["items"]
-    assert items[0]["personalized_final"] is not None
+    assert items[0]["personalized_final"] is None
 
     # 未知版本 404
     assert client.post("/api/train/activate/v42", json={
@@ -512,7 +504,7 @@ def test_train_versions_api_nan_meta_safe(client, model_dir, monkeypatch):
 # ---------------- R14：activate/deactivate 任务化 + 进度 ----------------
 
 def test_activate_deactivate_job_api(client, db, model_dir, training_data, monkeypatch):
-    """启用/停用走 interactive 池任务：202 即返回，进度字段随任务下发。"""
+    """旧独立评估不可发布；已发布模型仍可通过 interactive 任务停用。"""
     from app.config import settings
 
     monkeypatch.setattr(settings, "models_dir", model_dir)
@@ -525,18 +517,9 @@ def test_activate_deactivate_job_api(client, db, model_dir, training_data, monke
 
     r = client.post("/api/train/activate/v1", json={
         "evaluation_run_id": evaluation.id})
-    assert r.status_code == 202
-    job = r.json()["job"]
-    assert job["pool"] == "interactive"
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        body = client.get(f"/api/jobs/{job['id']}").json()
-        if body["status"] in ("done", "failed"):
-            break
-        time.sleep(0.1)
-    assert body["status"] == "done", body.get("error")
+    assert r.status_code == 409
+    personalizer.activate(db, model_dir, "v1")
     assert client.get("/api/train/status").json()["active_version"] == "v1"
-    assert body["detail"]  # 分相进度文本已落库
 
     # 409：activate 进行中再提交被拒（慢 handler 占住 interactive worker）
     import threading
@@ -545,14 +528,15 @@ def test_activate_deactivate_job_api(client, db, model_dir, training_data, monke
 
     release = threading.Event()
 
-    def slow_activate(session, job, params):
+    def slow_deactivate(session, job, params):
         release.wait(5)
 
-    monkeypatch.setitem(jobsvc.HANDLERS, "activate", slow_activate)
+    original_deactivate = jobsvc.HANDLERS["deactivate"]
+    monkeypatch.setitem(jobsvc.HANDLERS, "deactivate", slow_deactivate)
     try:
-        job2 = client.post("/api/train/activate/v1", json={
-            "evaluation_run_id": evaluation.id})
+        job2 = client.post("/api/train/deactivate")
         assert job2.status_code == 202
+        assert job2.json()["job"]["pool"] == "interactive"
         assert client.post("/api/train/activate/v1", json={
             "evaluation_run_id": evaluation.id}).status_code == 409
         assert client.post("/api/train/deactivate").status_code == 409
@@ -565,6 +549,7 @@ def test_activate_deactivate_job_api(client, db, model_dir, training_data, monke
             break
         time.sleep(0.1)
     assert body2["status"] == "done"
+    monkeypatch.setitem(jobsvc.HANDLERS, "deactivate", original_deactivate)
 
     # 停用也走任务
     r = client.post("/api/train/deactivate")

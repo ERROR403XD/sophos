@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db.models import (AnalysisFace, FaceIdentity, FeedbackEvent,
                            FeedbackSubject, MediaSource, PairComparison,
-                           StimulusRevision, UserRating, Video, utcnow)
+                           PreferenceExposure, StimulusRevision, UserRating, Video, utcnow)
 
 
 def _file_sha256(path: Path) -> str:
@@ -119,7 +119,11 @@ def _reserve_historical_id(session: Session, record, legacy_column) -> None:
 
 
 def record_rating(session: Session, rating: UserRating,
-                  *, analysis_face: AnalysisFace | None = None) -> FeedbackEvent:
+                  *, analysis_face: AnalysisFace | None = None,
+                  exposure: PreferenceExposure | None = None) -> FeedbackEvent:
+    if exposure is None:
+        from app.services import preference_partitions
+        preference_partitions.record_unblinded(session, rating.identity_id)
     _reserve_historical_id(session, rating, FeedbackEvent.legacy_rating_id)
     if rating.identity_id >= 0:
         subject = ensure_identity_subject(session, rating.identity_id)
@@ -134,12 +138,22 @@ def record_rating(session: Session, rating: UserRating,
         subject_id=subject.id, stimulus_id=stimulus.id,
         legacy_rating_id=rating.id, source="current",
         created_at=rating.created_at or utcnow())
+    if exposure is not None:
+        event.exposure_id = exposure.id
+        event.source = f"preference:{exposure.source}"
+        event.stimulus_id = (exposure.left_stimulus_id
+                            if rating.identity_id == exposure.left_identity_id
+                            else exposure.right_stimulus_id)
     session.add(event)
     session.flush()
     return event
 
 
-def record_pair(session: Session, pair) -> FeedbackEvent:
+def record_pair(session: Session, pair, *, exposure: PreferenceExposure | None = None) -> FeedbackEvent:
+    if exposure is None:
+        from app.services import preference_partitions
+        preference_partitions.record_unblinded(session, pair.winner_identity_id)
+        preference_partitions.record_unblinded(session, pair.loser_identity_id)
     _reserve_historical_id(session, pair, FeedbackEvent.legacy_pair_id)
     winner_subject = ensure_identity_subject(session, pair.winner_identity_id)
     loser_subject = ensure_identity_subject(session, pair.loser_identity_id)
@@ -152,6 +166,12 @@ def record_pair(session: Session, pair) -> FeedbackEvent:
         other_stimulus_id=loser_stimulus.id,
         legacy_pair_id=pair.id, source="current",
         created_at=pair.created_at or utcnow())
+    if exposure is not None:
+        event.exposure_id = exposure.id
+        event.source = f"preference:{exposure.source}"
+        winner_left = pair.winner_identity_id == exposure.left_identity_id
+        event.stimulus_id = exposure.left_stimulus_id if winner_left else exposure.right_stimulus_id
+        event.other_stimulus_id = exposure.right_stimulus_id if winner_left else exposure.left_stimulus_id
     session.add(event)
     session.flush()
     return event
@@ -163,6 +183,7 @@ def record_undo(session: Session, target: FeedbackEvent) -> FeedbackEvent:
         subject_id=target.subject_id, stimulus_id=target.stimulus_id,
         other_subject_id=target.other_subject_id,
         other_stimulus_id=target.other_stimulus_id,
+        exposure_id=target.exposure_id,
         replaces_event_id=target.id, source="current", created_at=utcnow())
     session.add(event)
     session.flush()
@@ -174,7 +195,7 @@ def latest_undoable_event(session: Session) -> FeedbackEvent | None:
         FeedbackEvent.replaces_event_id.is_not(None)).scalar_subquery()
     return session.execute(
         select(FeedbackEvent)
-        .where(FeedbackEvent.event_type.in_(("score", "thumbs", "pair")))
+        .where(FeedbackEvent.event_type.in_(("score", "thumbs", "pair", "tie", "unclear", "skip")))
         .where(FeedbackEvent.id.not_in(replaced_ids))
         .order_by(FeedbackEvent.created_at.desc(), FeedbackEvent.id.desc())
     ).scalars().first()

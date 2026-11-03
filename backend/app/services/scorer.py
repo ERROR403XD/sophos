@@ -21,11 +21,13 @@ import numpy as np
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 MODEL_VERSION = "scut_resnet18_v1"
+PREPROCESS_VERSION = "scut-short256-center224-cv2-linear-rgb-imagenet-v1"
+CROP_VERSION = "bbox-margin025-truncate-clamp-v1"
 
 
-def preprocess_bgr_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, float],
-                        margin: float = 0.25, size: int = 224) -> np.ndarray:
-    """bbox 外扩 margin 裁剪 → 短边 resize 256 → 中心裁 224 → 归一化 NCHW RGB。"""
+def scoring_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, float],
+                 margin: float = 0.25) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """保留基础评分原有整数取整、边缘截断和外扩语义。"""
     h, w = img_bgr.shape[:2]
     x1, y1, x2, y2 = bbox
     bw, bh = x2 - x1, y2 - y1
@@ -34,7 +36,13 @@ def preprocess_bgr_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, fl
     x2, y2 = min(w, int(x2 + mx)), min(h, int(y2 + my))
     if x2 - x1 < 8 or y2 - y1 < 8:
         raise ValueError("face crop too small")
-    crop = img_bgr[y1:y2, x1:x2]
+    return img_bgr[y1:y2, x1:x2].copy(), (x1, y1, x2, y2)
+
+
+def preprocess_scoring_crop(crop: np.ndarray) -> np.ndarray:
+    """已裁剪的评分像素进入 SCUT 的唯一预处理入口。"""
+    if crop.ndim != 3 or crop.shape[2] != 3 or min(crop.shape[:2]) < 8:
+        raise ValueError("invalid scoring crop")
 
     # 短边 resize 到 256
     ch, cw = crop.shape[:2]
@@ -48,6 +56,13 @@ def preprocess_bgr_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, fl
     x = crop[:, :, ::-1].astype(np.float32) / 255.0  # BGR→RGB
     x = (x - IMAGENET_MEAN) / IMAGENET_STD
     return x.transpose(2, 0, 1)[None].copy()  # NCHW
+
+
+def preprocess_bgr_crop(img_bgr: np.ndarray, bbox: tuple[float, float, float, float],
+                        margin: float = 0.25, size: int = 224) -> np.ndarray:
+    """bbox 外扩裁剪后复用冻结特征的同一预处理。"""
+    crop, _ = scoring_crop(img_bgr, bbox, margin)
+    return preprocess_scoring_crop(crop)
 
 
 class BaseScorer:

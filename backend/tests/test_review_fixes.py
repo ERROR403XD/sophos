@@ -11,7 +11,7 @@ from app.config import settings
 from app.db.models import (Video, Face, FaceIdentity, FaceScore, UserRating,
                            BlindAnnotationPair, Job, ScoreRun, VideoScore,
                            PreferenceEvaluationResult, SourceRevision, MediaSource,
-                           PairComparison, FeedbackEvent)
+                           PairComparison, FeedbackEvent, KVSetting)
 from app.services import (blind_annotations, personalizer, pipeline, score_runs,
                           preference_evaluations)
 
@@ -142,27 +142,17 @@ def test_zero_effective_e0_blocks_activation(db, tmp_path, monkeypatch, answer):
     assert db.query(Job).filter_by(type="activate").count() == 0
 
 
-@pytest.mark.parametrize("when", ["queued", "building"])
-def test_worker_revalidates_hash_before_publication(db, tmp_path, monkeypatch, when):
-    from app.api.train import activate_version
+def test_worker_refuses_previously_queued_legacy_evaluation(db, tmp_path, monkeypatch):
     seed(db)
     provenance = manifest(db)
     directory = model(tmp_path, manifest=provenance)
     monkeypatch.setattr(settings, "models_dir", directory)
     run = evaluate(db, directory)
-    response = activate_version("v1", run.id, db)
-    job = db.get(Job, response["job"]["id"])
-    params = json.loads(job.params)
-    if when == "queued":
-        model(tmp_path, bias=123, manifest=provenance)
-    else:
-        original_build = score_runs.build_score_run
-        def replace_after_build(*args, **kwargs):
-            result = original_build(*args, **kwargs)
-            model(tmp_path, bias=123, manifest=provenance)
-            return result
-        monkeypatch.setattr(score_runs, "build_score_run", replace_after_build)
-    with pytest.raises(ValueError, match="hash|changed"):
+    params = {"version": "v1", "evaluation_run_id": run.id, "model_hash": run.model_hash}
+    job = Job(type="activate", status="queued", params=json.dumps(params))
+    db.add(job)
+    db.commit()
+    with pytest.raises(ValueError, match="双基线"):
         pipeline.activate_handler(db, job, params)
     assert score_runs.active_run_id(db) is None
     assert personalizer.active_version(db) is None
@@ -278,12 +268,15 @@ def test_pair_request_retry_and_undo_do_not_duplicate_feedback(client, db):
 
 
 def test_personal_score_sort_orders_across_pages(client, db):
+    db.add(KVSetting(key="active_pers_model", value='"v1"'))
+    db.add(KVSetting(key="active_score_run_id", value='7'))
     for index, score in enumerate([20., 80., 40.]):
         video = Video(path=f"/review/{index}.mp4", filename=f"{index}.mp4", dir_path="/review",
                       status="done", container="mp4")
         db.add(video)
         db.flush()
-        db.add(VideoScore(video_id=video.id, personalized_final=score, final_score=100-score))
+        db.add(VideoScore(video_id=video.id, personalized_final=score, final_score=100-score,
+                          score_model_version="pers:v1:run:7"))
     db.commit()
     actual = []
     for page in range(1, 4):
@@ -378,7 +371,8 @@ def test_legacy_blind_answers_participate_in_new_independent_evaluation(db, tmp_
     e0 = db.query(PreferenceEvaluationResult).filter_by(run_id=run.id, experiment="E0").one()
     assert e0.status == "ready" and e0.pair_count == 1
     assert db.get(BlindAnnotationPair, pair.id).answer == "prefer_left"
-    preference_evaluations.require_activation_evaluation(db, "v1", run.model_hash, run.id)
+    with pytest.raises(ValueError, match="双基线"):
+        preference_evaluations.require_activation_evaluation(db, "v1", run.model_hash, run.id)
     combined = evaluate(db, directory)
     assert combined.status == "ready"
     assert json.loads(combined.manifest)["answered_pair_count"] == 2

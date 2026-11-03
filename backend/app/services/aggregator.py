@@ -1,7 +1,7 @@
 """视频综合分聚合与滚动更新（M4 实现）。
 
 设计（docs/ARCHITECTURE.md §3.3/§3.4）：
-- 聚合：video.final_score = personalized_final（存在且启用）否则 base_final
+- 聚合：启用个人模型后只发布完整个人分，未就绪为 null；未启用时用基础分
 - *_final = mean(top-K identity 分数)，K=SOPHOS_TOPK 默认 3
 - 路人过滤：identity 需满足 n_samples>=2 或代表帧质量分 >= QUALITY_FLOOR(0.35)
 - 滚动更新触发点：视频处理完成（M4）、新评分/新模型启用（M6 接 dirty 重算）
@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db.models import Face, FaceIdentity, FaceScore, VideoScore
+from app.services import scoring_inputs
 
 QUALITY_FLOOR = 0.35  # 代表帧质量下限（低于此且样本数<2 的面容视为路人/误检）
 
@@ -37,10 +38,10 @@ def eligible_scores(session: Session, video_id: int,
         and (identity.n_samples >= 2 or (quality or 0.0) >= QUALITY_FLOOR)
     ]
     base_rows = list(eligible)
+    _, run_id = scoring_inputs.active_publication(session)
     personal_rows = [
         (identity, score, quality) for identity, score, quality in eligible
-        if (active_model and score.pers_model_version == active_model
-            and score.personalized_score is not None)
+        if scoring_inputs.current_score(identity, score, quality, active_model, run_id)
     ]
     base_rows.sort(key=lambda row: row[1].base_score or 0.0, reverse=True)
     personal_rows.sort(
@@ -67,7 +68,7 @@ def recompute_video(session: Session, video_id: int, commit: bool = True) -> dic
     commit=False 供 recompute_all 批量路径使用（分块统一提交，
     R5 大规模：数万视频逐条提交在网络盘上是分钟级放大）。
     """
-    active_model = _active_model(session)
+    active_model, run_id = scoring_inputs.active_publication(session)
     base_eligible, personal_eligible = eligible_scores(
         session, video_id, active_model)
     topk = max(1, settings.topk)
@@ -82,8 +83,9 @@ def recompute_video(session: Session, video_id: int, commit: bool = True) -> dic
     personal_complete = len(personal_eligible) == len(base_eligible)
     personal_usable = (pers_final is not None and active_model
                        and personal_complete)
-    final = (pers_final if (pers_final is not None and active_model
-                            and personal_complete) else base_final)
+    if not personal_usable:
+        pers_final = None
+    final = pers_final if active_model else base_final
     detail_rows = picked if personal_usable else base_picked
 
     detail = [
@@ -102,8 +104,9 @@ def recompute_video(session: Session, video_id: int, commit: bool = True) -> dic
     row.identity_count = len(base_eligible)
     row.topk_detail = json.dumps(detail, ensure_ascii=False)
     row.score_model_version = (
-        f"pers:{active_model}" if personal_usable
-            else f"base:{base_picked[0][1].base_model_version if base_picked else 'none'}")
+        f"pers:{active_model}:run:{run_id}" if personal_usable else
+        f"pending:{active_model}:run:{run_id}" if active_model else
+        f"base:{base_picked[0][1].base_model_version if base_picked else 'none'}")
     if commit:
         session.commit()
     return {"final": final, "base": base_final, "personalized": pers_final,

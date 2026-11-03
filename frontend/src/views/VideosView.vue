@@ -22,11 +22,11 @@
         <template #default="{ row }">
           <el-tag v-if="row.final_score != null" :type="scoreType(row.final_score)"
                   effect="dark">{{ row.final_score }}</el-tag>
-          <span v-else style="color:#c0c4cc">未处理</span>
+          <span v-else style="color:#c0c4cc">{{ row.score_status === 'pending' ? '个人评分待就绪' : '暂无评分' }}</span>
         </template>
       </el-table-column>
       <el-table-column label="基础分" prop="base_final" width="100" sortable="custom" />
-      <el-table-column label="个性化分" prop="personalized_final" width="110" sortable="custom" />
+      <el-table-column label="面容偏好均分" prop="personalized_final" width="125" sortable="custom" />
       <el-table-column label="分数来源" prop="score_source" width="150" show-overflow-tooltip />
       <el-table-column label="面容数" prop="identity_count" width="90" />
       <el-table-column label="状态" prop="status" width="100">
@@ -64,7 +64,8 @@
             综合 {{ row.final_score }}
           </el-tag>
           <el-tag v-if="row.base_final != null" type="info" effect="plain">基础 {{ row.base_final }}</el-tag>
-          <el-tag v-if="row.personalized_final != null" type="warning" effect="plain">个性 {{ row.personalized_final }}</el-tag>
+          <el-tag v-if="row.personalized_final != null" type="warning" effect="plain">面容偏好均分 {{ row.personalized_final }}</el-tag>
+          <el-tag v-if="row.score_status === 'pending'" type="info" effect="plain">个人评分待就绪</el-tag>
           <el-tag v-if="row.score_source" type="info" effect="plain">来源 {{ row.score_source }}</el-tag>
           <el-tag :type="row.status === 'done' ? 'success' : row.status === 'failed' ? 'danger' : 'info'" effect="plain">
             {{ row.status }}

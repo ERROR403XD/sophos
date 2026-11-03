@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db.session import get_db
+from app.db.models import ScoreRun
 from app.services import personalizer
 from app.services.jobs import has_active_job, job_detail, submit_job
 from app.services.personalizer import active_version, list_versions
@@ -36,6 +37,30 @@ def train_status(db: Session = Depends(get_db)) -> dict:
         "active_version": active_version(db),
         "last_job": job_detail(job_row) if job_row else None,
     }
+
+
+@router.get("/score-runs")
+def published_score_runs(db: Session = Depends(get_db)) -> dict:
+    rows = db.execute(select(ScoreRun).where(ScoreRun.activated_at.is_not(None))
+                      .order_by(ScoreRun.id.desc()).limit(50)).scalars()
+    return {"items": [{"id": row.id, "model_version": row.model_version,
+                       "status": row.status, "activated_at": row.activated_at,
+                       "restorable": bool(row.model_hash and row.model_version)} for row in rows]}
+
+
+@router.post("/restore-score-run/{run_id}", status_code=202)
+def restore_score_run(run_id: int, db: Session = Depends(get_db)) -> dict:
+    from app.services import score_runs
+    run = db.get(ScoreRun, run_id)
+    if run is None or not run.activated_at or not run.model_hash or not run.model_version:
+        raise HTTPException(status_code=409, detail={
+            "code": "RESTORE_UNAVAILABLE", "message": "only a previously published model run can be restored"})
+    if has_active_job(db, "activate") or has_active_job(db, "deactivate"):
+        raise HTTPException(status_code=409, detail={
+            "code": "ACTIVATE_RUNNING", "message": "a publication change is already queued/running"})
+    job = submit_job(db, "activate", {"restore_run_id": run_id,
+                                     "expected_previous_run": score_runs.active_run_id(db)})
+    return {"job": job_detail(job)}
 
 
 @router.get("/versions")

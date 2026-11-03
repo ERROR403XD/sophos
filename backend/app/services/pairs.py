@@ -236,6 +236,8 @@ def _uncompared_global_pair(session: Session, ids: list[int]) -> tuple[int, int]
 
 def _isolated_identity_rows(session: Session, sample_size: int) -> dict[int, dict]:
     """返回从未出现在盲标注中的身份，作为 E2-E4 隔离训练候选。"""
+    from app.services import preference_partitions
+    excluded_videos = preference_partitions.excluded_video_ids(session)
     used_in_blind = (
         select(BlindAnnotationPair.low_identity_id)
         .union(select(BlindAnnotationPair.high_identity_id))
@@ -246,6 +248,7 @@ def _isolated_identity_rows(session: Session, sample_size: int) -> dict[int, dic
                FaceScore.base_score, FaceScore.personalized_score)
         .outerjoin(FaceScore, FaceScore.identity_id == FaceIdentity.id)
         .where(~FaceIdentity.id.in_(select(used_in_blind)))
+        .where(FaceIdentity.video_id.not_in(excluded_videos))
         .limit(max(2, sample_size))
     ).all()
     return {

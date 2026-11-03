@@ -1,16 +1,20 @@
 <template>
   <div class="train-workspace">
+    <PreferenceUpdatePanel @changed="load" />
+    <details class="advanced-training">
+      <summary>高级：研究评估、模型文件与发布回退</summary>
+      <el-alert type="info" :closable="false" title="以下旧训练与历史评估仅供研究，不能凭合法 E0 启用候选。日常更新请使用上方入口。" style="margin-bottom:16px" />
     <el-card class="training-panel" shadow="never" style="margin-bottom:16px">
-      <template #header><span class="card-heading"><AppIcon name="train" />训练控制</span></template>
+      <template #header><span class="card-heading"><AppIcon name="train" />旧线性训练（研究）</span></template>
       <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap">
         <el-button type="primary" :loading="training" @click="startTrain">
-          <AppIcon name="play" />个性化训练
+          <AppIcon name="play" />运行旧训练对照
         </el-button>
         <el-tag v-if="status.active_version" type="success" effect="dark">
           已启用：{{ status.active_version }}
         </el-tag>
         <el-tag v-else type="info" effect="plain">使用基础分</el-tag>
-        <el-tag type="warning" effect="plain">训练/启用需人工确认</el-tag>
+        <el-tag type="warning" effect="plain">研究产物不自动启用</el-tag>
         <el-button v-if="status.active_version" size="small" :disabled="activating"
                    @click="deactivate">停用</el-button>
       </div>
@@ -26,6 +30,16 @@
             （{{ activateProgress.done }} / {{ activateProgress.total }}）
           </template>
         </div>
+      </div>
+    </el-card>
+    <el-card shadow="never" style="margin-top:16px">
+      <template #header>已发布快照回退</template>
+      <div class="restore-actions">
+        <el-select v-model="restoreRunId" placeholder="选择此前已发布的快照" style="max-width:100%; width:320px">
+          <el-option v-for="run in publishedRuns.filter(item => item.restorable)" :key="run.id" :value="run.id"
+                     :label="`${run.model_version} · #${run.id} · ${run.activated_at}`" />
+        </el-select>
+        <el-button :disabled="!restoreRunId || activating" @click="restorePublished">回退此快照</el-button>
       </div>
     </el-card>
 
@@ -125,6 +139,7 @@
         </el-table>
       </div>
     </el-card>
+    </details>
   </div>
 </template>
 
@@ -132,10 +147,13 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, errText } from '../api'
+import PreferenceUpdatePanel from '../components/PreferenceUpdatePanel.vue'
 
 const status = ref({ active_version: null, last_job: null })
 const lastJob = computed(() => status.value.last_job)
 const versions = ref([])
+const publishedRuns = ref([])
+const restoreRunId = ref(null)
 const evaluationRuns = ref([])
 const evaluationSelections = ref({})
 const evaluationModelVersion = ref('')
@@ -157,6 +175,7 @@ async function load() {
   try {
     status.value = (await api.get('/train/status')).data
     versions.value = (await api.get('/train/versions')).data.versions
+    publishedRuns.value = (await api.get('/train/score-runs')).data.items
     evaluationRuns.value = (await api.get('/preference-evaluations/runs')).data.items
     evaluationModelVersion.value = versions.value[0]?.version || ''
   } catch (e) {
@@ -188,7 +207,11 @@ async function startFeatureCache() {
   try {
     const r = await api.post('/preference-evaluations/feature-caches')
     if (!r.data.job) {
-      ElMessage.success('SCUT 特征缓存已就绪')
+      if (r.data.status === 'partial') {
+        ElMessage.warning(`已有 ${r.data.cached_identities}/${r.data.expected_identities} 个评分观察可用，其余缺少原始评分图像`)
+      } else {
+        ElMessage.success('SCUT 特征缓存已就绪')
+      }
       return
     }
     featureJob.value = r.data.job
@@ -198,7 +221,11 @@ async function startFeatureCache() {
       const job = (await api.get(`/jobs/${r.data.job.id}`)).data
       featureJob.value = job
       if (job.status === 'done') {
-        ElMessage.success('SCUT 特征缓存完成，E3/E4 可评估')
+        if (job.result?.status === 'partial') {
+          ElMessage.warning(`已缓存 ${job.result.identities}/${job.result.expected_identities} 个评分观察，其余缺少原始评分图像`)
+        } else {
+          ElMessage.success('SCUT 特征缓存完成，E3/E4 可评估')
+        }
         break
       }
       if (job.status === 'failed') {
@@ -218,7 +245,8 @@ function resultText(run, experiment) {
   if (!row) return '—'
   if (row.status !== 'ready') return row.detail?.reason || '暂无有效样本'
   return `${row.correct_count}/${row.pair_count} · ${(row.accuracy * 100).toFixed(1)}%` +
-    `（95% CI ${(row.ci_low * 100).toFixed(1)}–${(row.ci_high * 100).toFixed(1)}%）`
+    (Number.isFinite(row.ci_low) && Number.isFinite(row.ci_high)
+      ? `（95% CI ${(row.ci_low * 100).toFixed(1)}–${(row.ci_high * 100).toFixed(1)}%）` : '（关联区间见更新依据）')
 }
 
 function blockedText(run) {
@@ -232,10 +260,8 @@ function trainingPairsText(run) {
 }
 
 function canActivate(run) {
-  const e0 = run.results.find(item => item.experiment === 'E0')
-  return run.status === 'ready' && run.evaluation_version === 'preference-eval-v2' &&
-    run.manifest?.isolation?.verified === true && e0?.status === 'ready' &&
-    e0.pair_count > 0 && Number.isFinite(e0.accuracy)
+  return run.status === 'ready' && run.evaluation_version === 'preference-release-v1'
+    && run.manifest?.gate?.decision === 'ready'
 }
 
 function evaluationOption(run) {
@@ -311,7 +337,7 @@ async function startTrain() {
         if (v && !versions.value.some(x => x.version === v)) {
           ElMessage.warning(`已训练 ${v}，但未出现在版本列表——请检查 data/models 卷挂载与容器日志`)
         } else {
-          ElMessage.success(`训练完成（${v || '新版本'}），可在下方启用新版本`)
+          ElMessage.success(`研究训练完成（${v || '新版本'}），不构成发布许可`)
         }
         break
       }
@@ -356,6 +382,14 @@ async function deactivate() {
   }
 }
 
+async function restorePublished() {
+  if (!restoreRunId.value || activating.value) return
+  try {
+    const response = await api.post(`/train/restore-score-run/${restoreRunId.value}`)
+    watchActivateJob(response.data.job.id)
+  } catch (error) { ElMessage.error(errText(error)) }
+}
+
 // R11：偏好模型导出/导入。导出 = 单个 zip（模型参数 + 训练指标，几 KB），
 // 导入 = 落盘为新版本（冲突自动重编号），不自动启用。
 async function exportVersion(version) {
@@ -380,7 +414,7 @@ async function doImport({ file }) {
     const r = await api.post('/train/import', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     })
-    ElMessage.success(`已导入为 ${r.data.meta.version}，请在列表中手动启用`)
+    ElMessage.success(`已导入为 ${r.data.meta.version}，尚未通过发布检验，不自动启用`)
     await load()
   } catch (e) {
     ElMessage.error(errText(e))
@@ -396,6 +430,8 @@ onUnmounted(stopWatchActivate)
 </script>
 
 <style scoped>
+.advanced-training > summary { cursor: pointer; padding: 16px 0; }
+.restore-actions { display: flex; gap: 12px; flex-wrap: wrap; }
 .evaluation-detail { max-width: 480px; display: flex; flex-direction: column; gap: 4px; }
 .stratum-row { display: flex; justify-content: space-between; gap: 16px; color: #606266; font-size: 13px; }
 </style>

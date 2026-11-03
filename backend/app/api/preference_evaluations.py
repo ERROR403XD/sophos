@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.db.models import FeatureCacheRun, PreferenceEvaluationRun
+from app.db.models import PreferenceEvaluationRun
 from app.db.session import get_db
 from app.services import feature_cache, jobs as jobsvc
 from app.services import preference_evaluations
@@ -58,11 +58,10 @@ def start_feature_cache(db: Session = Depends(get_db)) -> dict:
         raise HTTPException(status_code=409, detail={
             "code": "JOB_RUNNING",
             "message": "a feature cache job is already queued/running"})
-    ready = db.execute(
-        select(FeatureCacheRun).where(FeatureCacheRun.status == "ready")
-        .order_by(FeatureCacheRun.id.desc())).scalars().first()
-    if ready is not None and ready.input_revision == feature_cache._input_revision(db):
-        return {"job": None, "run": ready.result_summary}
     run = feature_cache.create_run(db)
+    if run.status in ("ready", "partial"):
+        return {"job": None, "run": run.result_summary, "run_id": run.id,
+                "status": run.status, "cached_identities": run.cached_identities,
+                "expected_identities": run.expected_identities}
     job = jobsvc.submit_job(db, "feature_cache", {"run_id": run.id})
     return {"job": jobsvc.job_detail(job), "run_id": run.id}

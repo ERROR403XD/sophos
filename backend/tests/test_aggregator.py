@@ -3,7 +3,7 @@ import json
 
 from app.db.models import (Face, FaceIdentity, FaceScore, KVSetting, Video,
                            VideoScore)
-from app.services import aggregator
+from app.services import aggregator, scoring_inputs
 
 
 def _mk_video(db, path):
@@ -101,7 +101,10 @@ def test_active_personalized_scores_select_topk_and_stale_scores_are_ignored(db)
         score = db.get(FaceScore, identity.id)
         score.personalized_score = personalized[identity.id]
         score.pers_model_version = "v1"
+        score.pers_run_id = 1
+        score.pers_input_revision = scoring_inputs.revision(identity, score, 0.8)
     db.add(KVSetting(key="active_pers_model", value='"v1"'))
+    db.add(KVSetting(key="active_score_run_id", value='1'))
     db.commit()
 
     try:
@@ -119,7 +122,7 @@ def test_active_personalized_scores_select_topk_and_stale_scores_are_ignored(db)
         top_ids = [item["identity_id"] for item in json.loads(row.topk_detail)]
         assert top_ids == [identities[1].id, identities[2].id, identities[3].id]
         assert info["personalized"] is None
-        assert row.final_score == row.base_final
+        assert row.final_score is None
     finally:
         settings.topk = original_topk
 
@@ -142,7 +145,10 @@ def test_personalized_topk_is_independent_and_requires_full_coverage(db):
         score = db.get(FaceScore, identity.id)
         score.personalized_score = personalized[identity.id]
         score.pers_model_version = "v1"
+        score.pers_run_id = 1
+        score.pers_input_revision = scoring_inputs.revision(identity, score, 0.8)
     db.add(KVSetting(key="active_pers_model", value='"v1"'))
+    db.add(KVSetting(key="active_score_run_id", value='1'))
     db.commit()
 
     try:
@@ -152,7 +158,7 @@ def test_personalized_topk_is_independent_and_requires_full_coverage(db):
         assert top_ids == [identities[0].id, identities[2].id]
         assert info["eligible"] == 3
         assert info["scored"] == 3
-        assert row.score_model_version == "pers:v1"
+        assert row.score_model_version == "pers:v1:run:1"
 
         db.get(FaceScore, identities[0].id).personalized_score = None
         db.commit()
@@ -162,8 +168,8 @@ def test_personalized_topk_is_independent_and_requires_full_coverage(db):
         assert top_ids == [identities[1].id, identities[2].id]
         assert info["eligible"] == 3
         assert info["scored"] == 2
-        assert info["personalized"] == 60.0
-        assert row.final_score == row.base_final
-        assert row.score_model_version == "base:t"
+        assert info["personalized"] is None
+        assert row.final_score is None
+        assert row.score_model_version == "pending:v1:run:1"
     finally:
         settings.topk = original_topk

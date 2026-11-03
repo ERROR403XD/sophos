@@ -11,7 +11,7 @@ from app.config import settings
 from app.db.models import FaceIdentity, FaceScore, PairComparison, UserRating, Video
 from app.db.session import get_db
 from app.services import feedback_events
-from app.services import streamer
+from app.services import scoring_inputs, streamer
 from app.services.pairs import pick_pair
 
 router = APIRouter(prefix="/faces", tags=["faces"])
@@ -45,7 +45,8 @@ def _rep_timestamps(db: Session, rep_face_ids: list[int | None]) -> dict[int, fl
 
 
 def _item(identity: FaceIdentity, video: Video | None, score: FaceScore | None,
-          my_rating: str | None = None, timestamp_sec: float | None = None) -> dict:
+          my_rating: str | None = None, timestamp_sec: float | None = None, *,
+          publication=(None, None), quality=None) -> dict:
     # R5：rep_thumb 带 ?v={updated_at} 内容版本——重处理重建 identity 后 URL
     # 变化，配合 thumbs 端点的 immutable 缓存头，浏览器可长缓存缩略图
     v = identity.updated_at or "0"
@@ -57,6 +58,8 @@ def _item(identity: FaceIdentity, video: Video | None, score: FaceScore | None,
         hls_url = f"/api/videos/{video.id}/hls"  # R8(ADR-029)：移动端 HLS 会话
         stream_mode = streamer.decide_mode(
             video.path, video.vcodec, video.acodec, settings.transcode_enabled)
+    version, run_id = publication
+    ready = scoring_inputs.current_score(identity, score, quality, version, run_id)
     return {
         "id": identity.id,
         "video_id": identity.video_id,
@@ -74,9 +77,18 @@ def _item(identity: FaceIdentity, video: Video | None, score: FaceScore | None,
         "clip_female_mean": identity.clip_female_mean,  # R2：CLIP 第二意见（一致同意门控第二票）
         "occluded": bool(identity.occluded),            # R1(P2)：遮挡标记（auto/manual）
         "base_score": score.base_score if score else None,
-        "personalized_score": score.personalized_score if score else None,
+        "personalized_score": score.personalized_score if ready else None,
+        "personalized_status": "ready" if ready else "pending" if version else "inactive",
+        "score_reference_run_id": run_id if version else None,
+        "personalized_semantics": "published-reference-percentile",
         "my_rating": my_rating,
     }
+
+
+def _rep_qualities(db: Session, identities: list[FaceIdentity]) -> dict:
+    from app.db.models import Face
+    identifiers = [identity.rep_face_id for identity in identities if identity.rep_face_id is not None]
+    return dict(db.execute(select(Face.id, Face.quality_score).where(Face.id.in_(identifiers))).all())
 
 
 @router.get("")
@@ -130,7 +142,10 @@ def list_faces(page: int = 1, page_size: int = 50, video_id: int | None = None,
         rows = db.execute(stmt).all()
     ratings = _latest_ratings(db, [i.id for i, _, _ in rows])
     stamps = _rep_timestamps(db, [i.rep_face_id for i, _, _ in rows])
-    return {"items": [_item(i, v, s, ratings.get(i.id), stamps.get(i.rep_face_id))
+    qualities = _rep_qualities(db, [identity for identity, _, _ in rows])
+    publication = scoring_inputs.active_publication(db)
+    return {"items": [_item(i, v, s, ratings.get(i.id), stamps.get(i.rep_face_id),
+                           publication=publication, quality=qualities.get(i.rep_face_id))
                       for i, v, s in rows],
             "total": total, "page": page, "page_size": page_size}
 
@@ -166,8 +181,12 @@ def get_pair(strategy: str | None = None, db: Session = Depends(get_db)) -> dict
     by_id = {i.id: (i, v, s) for i, v, s in rows}
     a, b = picked
     stamps = _rep_timestamps(db, [by_id[a][0].rep_face_id, by_id[b][0].rep_face_id])
-    return {"a": _item(*by_id[a], timestamp_sec=stamps.get(by_id[a][0].rep_face_id)),
-            "b": _item(*by_id[b], timestamp_sec=stamps.get(by_id[b][0].rep_face_id))}
+    qualities = _rep_qualities(db, [by_id[a][0], by_id[b][0]])
+    publication = scoring_inputs.active_publication(db)
+    return {"a": _item(*by_id[a], timestamp_sec=stamps.get(by_id[a][0].rep_face_id),
+                       publication=publication, quality=qualities.get(by_id[a][0].rep_face_id)),
+            "b": _item(*by_id[b], timestamp_sec=stamps.get(by_id[b][0].rep_face_id),
+                       publication=publication, quality=qualities.get(by_id[b][0].rep_face_id))}
 
 
 @router.post("/pair/compare", status_code=200)
@@ -248,10 +267,16 @@ def undo_last_action(db: Session = Depends(get_db)) -> dict:
     - kind=pair   → {winner_id, loser_id}（对比页重新摆出这一对）。
     注意：评分/对比只影响个性化训练集（训练时读取），撤销不需要重算任何分数。
     """
+    from app.services import preference_feedback, preference_partitions
+    preference_partitions._lock(db)
     event = feedback_events.latest_undoable_event(db)
     if event is None:
         raise HTTPException(status_code=404, detail={
             "code": "NOTHING_TO_UNDO", "message": "no rating or comparison to undo"})
+    if event.exposure_id:
+        result = preference_feedback.undo(db, event.exposure_id)
+        db.commit()
+        return result
     if event.event_type == "pair":
         pair = db.execute(select(PairComparison).where(
             PairComparison.id == event.legacy_pair_id)).scalar_one_or_none()
@@ -395,7 +420,8 @@ def get_face(identity_id: int, db: Session = Depends(get_db)) -> dict:
         rep = db.get(Face, identity.rep_face_id)
     ratings = _latest_ratings(db, [identity_id])
     return {
-        **_item(identity, video, score, ratings.get(identity_id)),
+        **_item(identity, video, score, ratings.get(identity_id),
+                publication=scoring_inputs.active_publication(db), quality=rep.quality_score if rep else None),
         "timestamp_sec": rep.timestamp_sec if rep else None,
         "rep_quality": rep.quality_score if rep else None,
     }

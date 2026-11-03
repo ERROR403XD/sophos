@@ -23,14 +23,14 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.db.models import Video, VideoScore
 from app.db.session import get_db
-from app.services import hls, streamer
+from app.services import hls, scoring_inputs, streamer
 
 router = APIRouter(prefix="/videos", tags=["videos"])
 
@@ -51,18 +51,28 @@ _HLS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HLS_SEGMENT_RE = re.compile(r"^seg_\d+\.ts$")
 
 
-def _score_payload(score: VideoScore | None) -> dict:
+def _score_payload(score: VideoScore | None, publication=(None, None)) -> dict:
+    version, run_id = publication
+    ready = bool(score and version and run_id is not None and
+                 score.score_model_version == f"pers:{version}:run:{run_id}"
+                 and score.personalized_final is not None)
+    final = (score.personalized_final if ready else None) if version else (
+        score.base_final if score else None)
     # 注意：不含 identity_count，避免覆盖 video 行的面容数（M2 曾因此返回 null）
     return {
-        "final_score": score.final_score if score else None,
+        "final_score": final,
         "base_final": score.base_final if score else None,
-        "personalized_final": score.personalized_final if score else None,
+        "personalized_final": score.personalized_final if ready else None,
         "score_source": score.score_model_version if score else None,
         "score_updated_at": score.updated_at if score else None,
+        "score_status": ("ready" if ready else "pending") if version else (
+            "base" if final is not None else "unavailable"),
+        "score_semantics": "mean-topk-reference-percentile" if version else "base-score",
+        "score_reference_run_id": run_id if version else None,
     }
 
 
-def _item(video: Video, score: VideoScore | None) -> dict:
+def _item(video: Video, score: VideoScore | None, publication=(None, None)) -> dict:
     stream_mode = ("missing" if video.status == "missing"
                    else streamer.decide_mode(
                        video.path, video.vcodec, video.acodec,
@@ -84,7 +94,7 @@ def _item(video: Video, score: VideoScore | None) -> dict:
         # R8(ADR-029)：HLS 会话端点基路径（前端拼 {token}/index.m3u8?ss=&fallback=）
         "hls_url": f"/api/videos/{video.id}/hls",
         "updated_at": video.updated_at,
-        **_score_payload(score),
+        **_score_payload(score, publication),
     }
 
 
@@ -119,7 +129,15 @@ def list_videos(page: int = 1, page_size: int = 50, q: str | None = None,
     for f in filters:
         stmt = stmt.where(f)
     col = SORTABLE.get(sort, SORTABLE["final_score"])
-    stmt = stmt.order_by(col.desc() if order == "desc" else col.asc(), Video.id.desc())
+    publication = scoring_inputs.active_publication(db)
+    version, run_id = publication
+    if sort in ("final_score", "personalized_final") or sort not in SORTABLE:
+        if version:
+            col = case((VideoScore.score_model_version == f"pers:{version}:run:{run_id}",
+                        VideoScore.personalized_final), else_=None)
+        else:
+            col = VideoScore.base_final if sort != "personalized_final" else case((False, 0), else_=None)
+    stmt = stmt.order_by((col.desc() if order == "desc" else col.asc()).nulls_last(), Video.id.desc())
     rows = db.execute(stmt.offset((page - 1) * page_size).limit(page_size)).all()
     # R9（ADR-030）：本页容器未知的行惰性补嗅探并回写（上限=页大小 ≤200，单次
     # 读 600B）。用户在列表里看到的 play 方式与实际播放档位由此保持一致——
@@ -131,7 +149,7 @@ def list_videos(page: int = 1, page_size: int = 50, q: str | None = None,
             changed = True
     if changed:
         db.commit()
-    return {"items": [_item(v, s) for v, s in rows],
+    return {"items": [_item(v, s, publication) for v, s in rows],
             "total": total, "page": page, "page_size": page_size}
 
 
@@ -180,7 +198,7 @@ def get_video(video_id: int, db: Session = Depends(get_db)) -> dict:
         raise HTTPException(status_code=404, detail={
             "code": "VIDEO_NOT_FOUND", "message": f"video {video_id} not found",
         })
-    return _item(video, db.get(VideoScore, video_id))
+    return _item(video, db.get(VideoScore, video_id), scoring_inputs.active_publication(db))
 
 
 def _load_playable_video(video_id: int, db: Session) -> tuple[Video, Path, str | None, str | None]:

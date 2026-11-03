@@ -2,9 +2,12 @@
   <div class="blind-workspace">
     <div class="toolbar surface">
       <div>
-        <h2>标注批次</h2>
+        <h2>历史回归批次</h2>
+        <p>旧答案继续保留作回归检查；日常反馈请使用“日常偏好”，无需反复生成批次。</p>
       </div>
       <div class="actions">
+        <details>
+        <summary>高级：生成回归批次</summary>
         <el-input-number v-model="pairCount" :min="1" :max="500" />
         <el-select v-model="strategy" class="strategy-select">
           <el-option label="随机" value="random" />
@@ -13,6 +16,7 @@
         <el-button type="primary" :loading="creating" @click="createSession">
           生成批次
         </el-button>
+        </details>
         <el-button :disabled="!sessionId" @click="loadSessions">刷新</el-button>
       </div>
     </div>

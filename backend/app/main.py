@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import APP_VERSION
 from app.api import (analyze, auth, blind, faces, health, jobs as jobs_api, process,
-                     preference_evaluations, ratings, scan, settings as settings_api,
+                     preference, preference_evaluations, ratings, scan, settings as settings_api,
                      shadow, thumbs as thumbs_api, train, videos, workdirs)
 from app.api.middleware import AuthMiddleware
 from app.config import settings
@@ -88,7 +88,7 @@ for _router in (health.router, auth.router, workdirs.router, scan.router,
                 process.router, jobs_api.router, videos.router, faces.router,
                 blind.router, ratings.router, train.router, settings_api.router,
                 thumbs_api.router, analyze.router, shadow.router,
-                preference_evaluations.router):
+                preference_evaluations.router, preference.router):
     app.include_router(_router, prefix="/api")
 
 # frontend 构建产物托管（M5）；dist 不存在时跳过（纯后端模式）

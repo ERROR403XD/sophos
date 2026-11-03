@@ -183,8 +183,8 @@ def test_failed_candidate_and_post_publish_recompute_keep_active_snapshot(
     aggregator.recompute_all(db)
     db.expire_all()
     current = db.get(VideoScore, video.id)
-    assert current.final_score == published_video.final_score
-    assert current.score_model_version == published_video.score_model_version
+    assert current.final_score is None
+    assert current.score_model_version == f"pending:v1:run:{active.id}"
     assert published_identity_rows == {
         row.identity_id: row.personalized_score
         for row in db.execute(select(FaceScore)).scalars()}

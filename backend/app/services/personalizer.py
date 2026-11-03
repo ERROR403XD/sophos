@@ -56,7 +56,7 @@ from app.db.models import (
     BlindAnnotationPair,
     UserRating,
 )
-from app.services import aggregator
+from app.services import aggregator, scoring_inputs
 from app.services import score_runs
 
 ACTIVE_KEY = "active_pers_model"
@@ -184,12 +184,18 @@ def _analysis_features(session: Session) -> dict[int, np.ndarray]:
 
 def _training_identity_ids(session: Session) -> list[int]:
     """参与训练的 identity 集 = 有评分的 ∪ 出现在对比中的（R5 大规模口径）。"""
+    from app.services import preference_partitions
+    preference_partitions.synchronize_training_boundary(session)
+    excluded_videos = preference_partitions.excluded_video_ids(session)
     evaluation_ids = set(session.execute(
         select(BlindAnnotationPair.left_identity_id)
     ).scalars())
     evaluation_ids.update(session.execute(
         select(BlindAnnotationPair.right_identity_id)
     ).scalars())
+    if excluded_videos:
+        evaluation_ids.update(session.scalars(select(FaceIdentity.id).where(
+            FaceIdentity.video_id.in_(excluded_videos))))
     rated = set(session.execute(select(UserRating.identity_id)).scalars())
     pairs = session.execute(
         select(PairComparison.winner_identity_id, PairComparison.loser_identity_id)).all()
@@ -283,6 +289,7 @@ def percentile_scores(raws: list[float] | np.ndarray) -> np.ndarray:
 def train(session: Session, models_dir: Path) -> dict:
     """训练新版本并落盘；返回 meta dict（不自动启用）。"""
     data = build_training_set(session)
+    session.commit()
     n_abs, n_pair = len(data["abs"]), len(data["pairs"])
     total = n_abs + n_pair
     if total < MIN_TOTAL_SAMPLES:
@@ -355,17 +362,8 @@ def train(session: Session, models_dir: Path) -> dict:
         r2 = round(1 - ss_res / ss_tot, 4) if ss_tot > 1e-9 else None
     pair_acc = _pair_acc(w, b, [(norm(xi), norm(xj), y) for xi, xj, y in data["pairs"]])
 
-    out_dir = Path(models_dir) / "personalizer"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # 目录里混入非数字尾缀的文件（手工备份等）时跳过而不是让训练崩溃
-    existing = [int(p.stem[1:]) for p in out_dir.glob("v*.npz")
-                if p.stem[1:].isdigit()]
-    version = f"v{max(existing) + 1 if existing else 1}"
-
-    np.savez(out_dir / f"{version}.npz", w=w, b=np.float32(b), x_mean=x_mean, x_std=x_std,
-             training_manifest=json.dumps(data.get("training_manifest")))
     meta = {
-        "version": version, "n_abs": n_abs, "n_pair": n_pair,
+        "n_abs": n_abs, "n_pair": n_pair,
         "mae_train": mae, "r2_train": r2, "pair_acc": pair_acc,
         "feature_dim": int(dim), "output": "linear",
         "feature_schema": FEATURE_SCHEMA_ID,
@@ -375,9 +373,10 @@ def train(session: Session, models_dir: Path) -> dict:
             [row.id for row in session.query(PairComparison)], default=0),
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    (out_dir / f"{version}.meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-    return meta
+    from app.services import model_files
+    return model_files.write_version(models_dir, {
+        "w": w, "b": np.float32(b), "x_mean": x_mean, "x_std": x_std,
+        "training_manifest": json.dumps(data.get("training_manifest"))}, meta)
 
 
 def _pair_gradient(w: np.ndarray, pair_D: np.ndarray, pair_Y: np.ndarray,
@@ -428,13 +427,25 @@ def _load(models_dir: Path, version: str) -> dict:
         raise ValueError(
             "feature schema mismatch: model has "
             f"{feature_schema!r}, expected {FEATURE_SCHEMA_ID!r}")
-    if label_schema != EXPECTED_LABEL_SCHEMA:
+    from app.services import preference_learning
+    if label_schema not in (EXPECTED_LABEL_SCHEMA, preference_learning.LABEL_SCHEMA):
         raise ValueError(
             f"label schema mismatch: model has {label_schema!r}, expected "
             f"{EXPECTED_LABEL_SCHEMA!r}")
     if output != "linear":
         raise ValueError(f"unsupported model output contract: {output!r}")
+    shared_arrays = {}
+    if label_schema == preference_learning.LABEL_SCHEMA:
+        try:
+            shared_arrays = {name: float(z[name]) for name in (
+                "base_scale", "like_threshold", "like_temperature")}
+            shared_arrays["projection"] = z["projection"]
+            preference_learning.validate_model({"w": z["w"], "b": float(z["b"]),
+                "x_mean": z["x_mean"], "x_std": z["x_std"], **shared_arrays})
+        except (KeyError, TypeError) as exc:
+            raise ValueError("shared preference model is missing its parameter contract") from exc
     return {"w": z["w"], "b": float(z["b"]), "x_mean": z["x_mean"], "x_std": z["x_std"],
+            **shared_arrays, "label_schema": label_schema,
             "output": output, "meta": meta,
             "model_hash": hashlib.sha256(model_bytes).hexdigest(),
             "training_manifest": (json.loads(str(z["training_manifest"].item()))
@@ -503,9 +514,8 @@ def apply_version(session: Session, models_dir: Path, version: str,
             q = quality if quality is not None else 0.0
             x = np.concatenate([np.frombuffer(emb, dtype=np.float32),
                                 np.array([base, q], dtype=np.float32)])
-            nx = np.clip((x - m["x_mean"]) / m["x_std"], -10.0, 10.0)
             ids.append(iid)
-            raws.append(float(m["w"] @ nx + m["b"]))
+            raws.append(scoring_inputs.predict(m, x))
         scanned += len(rows)
         if progress_cb:
             progress_cb(min(scanned, total), grand_total)
@@ -560,16 +570,23 @@ def activate(session: Session, models_dir: Path, version: str,
 
     previous_run = score_runs.active_run_id(session)
     model = _load(models_dir, version)
+    release_update = None
 
     def validate():
+        nonlocal release_update
         if hashlib.sha256((Path(models_dir) / "personalizer" / f"{version}.npz")
                           .read_bytes()).hexdigest() != model["model_hash"]:
             raise ValueError("model changed during activation")
         if model_hash is not None and model_hash != model["model_hash"]:
             raise ValueError("queued model hash no longer matches")
         if evaluation_run_id is not None:
-            preference_evaluations.require_activation_evaluation(
-                session, version, model["model_hash"], evaluation_run_id)
+            release_update = preference_evaluations.require_activation_evaluation(
+                session, version, model["model_hash"], evaluation_run_id, models_dir=models_dir)
+
+    def published(run):
+        if release_update is not None:
+            release_update.status = "published"
+            release_update.published_run_id = run.id
 
     try:
         validate()
@@ -579,7 +596,7 @@ def activate(session: Session, models_dir: Path, version: str,
             apply_progress(0, count * 2)
         run = score_runs.build_score_run(session, models_dir, version, model=model)
         score_runs.materialize_run(session, run.id, expected_previous_run=previous_run,
-                                   before_publish=validate)
+                                   before_publish=validate, after_publish=published)
     except Exception:
         session.rollback()
         raise
@@ -678,25 +695,30 @@ def import_version(models_dir: Path, payload: bytes) -> dict:
             f"feature layout)")
     if meta.get("feature_schema") != FEATURE_SCHEMA_ID:
         raise ValueError("model archive feature schema is incompatible")
-    if meta.get("label_schema") != EXPECTED_LABEL_SCHEMA:
+    from app.services import preference_learning
+    if meta.get("label_schema") not in (EXPECTED_LABEL_SCHEMA, preference_learning.LABEL_SCHEMA):
         raise ValueError("model archive label schema is incompatible")
     if meta.get("output") != "linear":
         raise ValueError("model archive output contract is incompatible")
+    shared_arrays = {}
+    if meta.get("label_schema") == preference_learning.LABEL_SCHEMA:
+        try:
+            shared_arrays = {name: float(z[name]) for name in (
+                "base_scale", "like_threshold", "like_temperature")}
+            shared_arrays["projection"] = z["projection"]
+            preference_learning.validate_model({"w": w, "b": b, "x_mean": x_mean,
+                                                 "x_std": x_std, **shared_arrays})
+        except (KeyError, TypeError) as exc:
+            raise ValueError("shared preference archive is missing its parameter contract") from exc
     if _VERSION_RE.fullmatch(str(meta.get("version") or "")) is None:
         raise ValueError("meta.json is missing a valid 'version' field")
 
-    out_dir = Path(models_dir) / "personalizer"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    original = str(meta["version"])
-    taken = {p.stem for p in out_dir.glob("v*.npz")}
-    version = original if original not in taken else f"v{max((int(s[1:]) for s in taken), default=0) + 1}"
-    meta = {**meta, "version": version}
-    np.savez(out_dir / f"{version}.npz", w=w, b=np.float32(b),
-             x_mean=x_mean, x_std=x_std,
-             **({"training_manifest": z["training_manifest"]} if "training_manifest" in z else {}))
-    (out_dir / f"{version}.meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-    return meta
+    from app.services import model_files
+    return model_files.write_version(models_dir, {
+        "w": w, "b": np.float64(b) if shared_arrays else np.float32(b),
+        "x_mean": x_mean, "x_std": x_std, **shared_arrays,
+        **({"training_manifest": z["training_manifest"]} if "training_manifest" in z else {})},
+        meta, preferred=str(meta["version"]))
 
 
 def version_exists(models_dir: Path, version: str) -> bool:

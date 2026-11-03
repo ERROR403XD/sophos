@@ -45,6 +45,7 @@ POOLS: dict[str, str] = {
     "scan": "batch",
     "process": "batch",
     "train": "interactive",
+    "preference_update": "interactive",
     "analyze": "interactive",
     "activate": "interactive",     # R14：启用/停用模型（apply+聚合，大库分钟级）
     "deactivate": "interactive",
@@ -116,10 +117,13 @@ def _take_request(job_id: int) -> str | None:
     return None
 
 
-def submit_job(session: Session, job_type: str, params: dict | None = None) -> Job:
+def submit_job(session: Session, job_type: str, params: dict | None = None, *, before_commit=None) -> Job:
     job = Job(type=job_type, status="queued",
               params=json.dumps(params or {}, ensure_ascii=False))
     session.add(job)
+    if before_commit is not None:
+        session.flush()
+        before_commit(job)
     session.commit()
     session.refresh(job)
     _queues[POOLS.get(job_type, _BATCH_POOL)].put(job.id)
@@ -201,7 +205,7 @@ def reset_stale_jobs(session: Session) -> int:
     """
     n = 0
     for job in session.execute(select(Job).where(Job.status.in_(("queued", "running")))).scalars():
-        job.status = "failed"
+        job.status = "paused" if job.type == "preference_update" else "failed"
         job.error = "interrupted by process restart"
         job.finished_at = utcnow()
         n += 1

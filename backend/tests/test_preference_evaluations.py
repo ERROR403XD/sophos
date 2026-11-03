@@ -110,17 +110,18 @@ def test_preference_e2_e3_e4_train_only_nonblind_pairs(db, tmp_path):
 
 
 def test_preference_e2_e3_e4_train_isolated_models(db, tmp_path):
+    from tests.test_feature_cache import DummyScorer
+    from app.services import scoring_crops
+
     identities = _prepare(db)
-    run = FeatureCacheRun(model_version="scut-v1", model_hash="a" * 64,
-                          feature_schema=feature_cache.FEATURE_SCHEMA,
-                          input_revision="test", expected_identities=4,
-                          status="ready")
-    db.add(run)
-    db.flush()
     for identity in identities:
-        db.add(IdentityFeatureCache(
-            run_id=run.id, identity_id=identity.id,
-            feature=np.full(512, identity.id % 2, dtype=np.float32).tobytes()))
+        face = db.get(Face, identity.rep_face_id)
+        face.bbox_x1, face.bbox_y1, face.bbox_x2, face.bbox_y2 = 10, 10, 50, 50
+        db.flush()
+        scoring_crops.capture(db, identity, face,
+                              np.full((64, 64, 3), identity.id % 2 * 255, dtype=np.uint8))
+    db.commit()
+    feature_cache.execute_run(db, feature_cache.create_run(db), DummyScorer())
     blind = blind_annotations.create_session(db, requested_pairs=1,
                                              pool_size=4)
     pair = blind_annotations.next_pair(db, blind.id)
@@ -141,6 +142,10 @@ def test_preference_e2_e3_e4_train_isolated_models(db, tmp_path):
         assert results[experiment]["status"] == "ready", experiment
         assert results[experiment]["detail"]["training_pairs"] == 8
     assert json.loads(run.manifest)["isolation"]["training_sample_count"] == 8
+    evidence = json.loads(run.manifest)["scut_feature_snapshot"]
+    assert evidence["model_hash"] == feature_cache.model_hash()
+    assert evidence["feature_schema"] == feature_cache.FEATURE_SCHEMA
+    assert set(evidence["identities"]) == {str(identity.id) for identity in identities}
     stratified = json.loads(run.manifest)["stratified_pair_counts"]
     assert len(stratified) == 1
     assert list(stratified.values()) == [1]

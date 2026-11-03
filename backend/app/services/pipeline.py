@@ -426,6 +426,10 @@ def _persist_groups(session: Session, video: Video,
             frame_img = cv2.imdecode(data, cv2.IMREAD_COLOR)
             if frame_img is not None:
                 thumb_img = portrait_crop(frame_img, rep_sample.bbox)
+                if rep_sample.source_frame is not None:
+                    from app.services import scoring_crops
+
+                    scoring_crops.capture(session, identity, session.get(Face, rep_face_id), frame_img)
         thumbs.save_thumb(identity.id, thumb_img)
         if rep_sample.base_score is not None:
             session.add(FaceScore(identity_id=identity.id,
@@ -573,7 +577,13 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
         video.status_msg = ("no faces detected" if not samples
                             else "no valid faces for gender selection (all gated out)")
     session.commit()
-    aggregator.recompute_video(session, video.id)  # 滚动更新视频-分数对照表
+    from app.services import incremental_scores
+    try:
+        incremental_scores.score_video(session, settings.final_models_dir(), video.id)
+    except Exception:
+        session.rollback()
+        log.exception("incremental scoring deferred for video %s", video.id)
+    aggregator.recompute_video(session, video.id)
     return {"identities": n_identities, "samples": len(samples),
             "phase_samples": phase_samples,
             "gender_rejected_groups": dropped_gender_groups,
@@ -673,6 +683,14 @@ def process_handler(session: Session, job: Job, params: dict) -> None:
                             ensure_ascii=False)
 
 
+def preference_update_handler(session: Session, job: Job, params: dict) -> None:
+    from app.services import preference_updates
+
+    result = preference_updates.run(session, settings.final_models_dir(), params["update_id"],
+                                     checkpoint=lambda: check_point(session, job))
+    job.result = json.dumps({"update_id": result["id"], "status": result["status"]}, ensure_ascii=False)
+
+
 def train_handler(session: Session, job: Job, params: dict) -> None:
     check_point(session, job)  # R5：训练耗时极短，仅起点检查
     from app.services import personalizer
@@ -714,6 +732,12 @@ def activate_handler(session: Session, job: Job, params: dict) -> None:
     from app.config import settings
     from app.services import aggregator, personalizer
 
+    if "restore_run_id" in params:
+        from app.services import score_runs
+        restored = score_runs.restore_run(session, settings.final_models_dir(), params["restore_run_id"],
+            expected_previous_run=params["expected_previous_run"])
+        job.result = json.dumps({"score_run_id": restored.id, "version": restored.model_version})
+        return
     version = params["version"]
     n_ident = session.execute(
         select(func.count()).select_from(FaceIdentity)).scalar_one()
@@ -827,7 +851,7 @@ def feature_cache_handler(session: Session, job: Job, params: dict) -> None:
         raise LookupError(f"feature cache run {params['run_id']} not found")
     model_path = settings.final_models_dir() / "beauty_scut_penultimate512.onnx"
     if not model_path.is_file():
-        raise FileNotFoundError("beauty_scut.onnx missing")
+        raise FileNotFoundError("beauty_scut_penultimate512.onnx missing")
     scorer = feature_cache.PenultimateScorer(model_path)
     job.total = max(1, run.expected_identities)
     job.done = run.cached_identities
@@ -840,8 +864,8 @@ def feature_cache_handler(session: Session, job: Job, params: dict) -> None:
         set_detail(f"SCUT 中间特征：{done}/{total} 个面容")
 
     result = feature_cache.execute_run(session, run, scorer, progress=progress)
-    job.done = job.total = max(1, result["identities"])
-    job.result = json.dumps({"feature_cache_run_id": run.id, **result},
+    job.done = job.total = max(1, result["expected_identities"])
+    job.result = json.dumps({"feature_cache_run_id": run.id, "status": run.status, **result},
                             ensure_ascii=False)
 
 
@@ -849,6 +873,7 @@ def register_all() -> None:
     register_handler("scan", scan_handler)
     register_handler("process", process_handler)
     register_handler("train", train_handler)
+    register_handler("preference_update", preference_update_handler)
     register_handler("analyze", analyze_handler)
     register_handler("activate", activate_handler)
     register_handler("deactivate", deactivate_handler)

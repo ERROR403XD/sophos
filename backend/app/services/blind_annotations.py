@@ -178,6 +178,10 @@ def create_session(db: Session, *, requested_pairs: int, strategy: str = "random
             left_asset_version=identity_versions.get(left_id),
             right_asset_version=identity_versions.get(right_id),
         ))
+    db.flush()
+    from app.services import preference_partitions
+    preference_partitions.reserve_regression(db, [
+        identity_id for selected in selected_pairs for identity_id in selected])
     db.commit()
     return session
 

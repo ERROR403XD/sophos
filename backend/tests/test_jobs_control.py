@@ -193,6 +193,7 @@ def test_pool_mapping_and_job_detail_pool(db):
     """R13：任务类型 → 池映射固定；job_detail 下发 pool 字段。"""
     assert jobsvc.POOLS == {"scan": "batch", "process": "batch",
                             "train": "interactive", "analyze": "interactive",
+                            "preference_update": "interactive",
                             "activate": "interactive",
                             "deactivate": "interactive",
                             "shadow_extract": "batch", "shadow_score": "batch",

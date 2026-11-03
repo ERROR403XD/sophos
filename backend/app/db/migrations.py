@@ -21,6 +21,26 @@ log = logging.getLogger("sophos.migrations")
 
 # 表 -> 新增列定义（与 models.py 保持一致；顺序即补列顺序）
 NEW_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    "feature_cache_run": [
+        ("input_manifest", "TEXT"),
+        ("preprocess_version", "TEXT"),
+    ],
+    "identity_feature_cache": [
+        ("input_revision", "TEXT"),
+        ("crop_id", "INTEGER"),
+        ("feature_hash", "TEXT"),
+    ],
+    "preference_update": [
+        ("request_id", "TEXT"),
+        ("activation_job_id", "INTEGER"),
+    ],
+    "face_score": [
+        ("pers_run_id", "INTEGER"),
+        ("pers_input_revision", "TEXT"),
+    ],
+    "identity_score_run": [
+        ("input_revision", "TEXT"),
+    ],
     "job": [
         ("detail", "TEXT"),
     ],
@@ -49,6 +69,7 @@ NEW_COLUMNS: dict[str, list[tuple[str, str]]] = {
     "feedback_event": [
         ("replaces_event_id", "INTEGER"),
         ("request_id", "TEXT"),
+        ("exposure_id", "TEXT"),
     ],
     "shadow_observation": [
         ("source_frame_width", "INTEGER"),
@@ -66,6 +87,12 @@ NEW_COLUMNS: dict[str, list[tuple[str, str]]] = {
 # R5（ADR-024）：旧库补建复合索引（新库由 models.py 的 __table_args__ / index=True
 # 在 create_all 时直接创建）。守卫条件：表存在且所需列齐全（旧 schema 可能缺列）。
 NEW_INDEXES: list[tuple[str, str, str, list[str]]] = [
+    ("uq_preference_update_request_id",
+     "CREATE UNIQUE INDEX IF NOT EXISTS uq_preference_update_request_id ON preference_update (request_id)",
+     "preference_update", ["request_id"]),
+    ("ix_feedback_event_exposure_id",
+     "CREATE INDEX IF NOT EXISTS ix_feedback_event_exposure_id ON feedback_event (exposure_id)",
+     "feedback_event", ["exposure_id"]),
     ("uq_feedback_event_request_id",
      "CREATE UNIQUE INDEX IF NOT EXISTS uq_feedback_event_request_id ON feedback_event (request_id)",
      "feedback_event", ["request_id"]),

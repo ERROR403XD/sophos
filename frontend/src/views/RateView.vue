@@ -175,6 +175,8 @@ async function undoLast() {
       total.value += 1
       prefetchNext()
       ElMessage.success('已撤销上一条评分，这张面容已回到队首')
+    } else if (r.data.kind === 'exposure') {
+      ElMessage.success('已撤销整次日常反馈（同时喜欢 / 不喜欢也一并撤销）')
     } else {
       ElMessage.success('已撤销最近一次对比（对比页可重新选择）')
     }

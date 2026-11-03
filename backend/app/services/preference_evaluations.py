@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (BlindAnnotationPair, Face, FaceIdentity, FaceScore,
                            PairComparison, PreferenceEvaluationResult,
                            PreferenceEvaluationRun, UserRating, Video)
-from app.services import feature_cache, personalizer
+from app.services import feature_cache, personalizer, scoring_inputs
 
 EVALUATION_VERSION = "preference-eval-v2"
 MIN_RECOMMENDED_PAIRS = 300
@@ -115,6 +115,7 @@ def _winner_identity(pair: BlindAnnotationPair) -> int | None:
 
 
 def _training_pairs(session: Session, pair_cutoff: int) -> list[tuple[int, int]]:
+    allowed_ids = set(personalizer._training_identity_ids(session))
     evaluation_ids = set()
     for pair in session.execute(
             select(BlindAnnotationPair)
@@ -125,7 +126,8 @@ def _training_pairs(session: Session, pair_cutoff: int) -> list[tuple[int, int]]
             select(PairComparison.winner_identity_id,
                    PairComparison.loser_identity_id)
             .order_by(PairComparison.id)).all():
-        if winner not in evaluation_ids and loser not in evaluation_ids:
+        if (winner in allowed_ids and loser in allowed_ids
+                and winner not in evaluation_ids and loser not in evaluation_ids):
             result.append((winner, loser))
     return result
 
@@ -285,21 +287,11 @@ def _isolation(model: dict, session: Session, pairs: list) -> dict:
 
 
 def require_activation_evaluation(session: Session, version: str, model_hash: str,
-                                  evaluation_run_id: int) -> None:
-    evaluation = session.get(PreferenceEvaluationRun, evaluation_run_id, populate_existing=True)
-    if (evaluation is None or evaluation.status != "ready"
-            or evaluation.evaluation_version != EVALUATION_VERSION
-            or evaluation.model_version != version or evaluation.model_hash != model_hash):
-        raise ValueError("启用需要当前评估规范下、同版本同模型哈希的有效独立评估")
-    manifest = json.loads(evaluation.manifest or "{}")
-    e0 = session.execute(select(PreferenceEvaluationResult).where(
-        PreferenceEvaluationResult.run_id == evaluation.id,
-        PreferenceEvaluationResult.experiment == "E0")).scalar_one_or_none()
-    if (not manifest.get("isolation", {}).get("verified") or e0 is None
-            or e0.status != "ready" or e0.pair_count <= 0
-            or e0.accuracy is None or not math.isfinite(e0.accuracy)
-            or not 0 <= e0.accuracy <= 1):
-        raise ValueError("启用需要训练隔离已验证且至少包含一对有效样本的 E0 评估")
+                                  evaluation_run_id: int, *, models_dir: Path | None = None):
+    from app.config import settings
+    from app.services import preference_updates
+    return preference_updates.require_release(session, models_dir or settings.final_models_dir(),
+                                                version, model_hash, evaluation_run_id)
 
 
 def evaluate_model(session: Session, models_dir: Path,
@@ -322,7 +314,6 @@ def evaluate_model(session: Session, models_dir: Path,
     features = _features(
         session, {identity_id for pair in answered for identity_id in (
             pair.left_identity_id, pair.right_identity_id)})
-    normalize = _normalizer(model)
     embeddings = _current_model_feature(
         session, {identity_id for pair in answered for identity_id in (
             pair.left_identity_id, pair.right_identity_id)})
@@ -337,9 +328,10 @@ def evaluate_model(session: Session, models_dir: Path,
         if left_feature is None or right_feature is None:
             e0_missing += 1
             continue
-        left_score = float(model["w"] @ normalize(left_feature) + model["b"])
-        right_score = float(model["w"] @ normalize(right_feature) + model["b"])
-        if not math.isfinite(left_score) or not math.isfinite(right_score):
+        try:
+            left_score = scoring_inputs.predict(model, left_feature)
+            right_score = scoring_inputs.predict(model, right_feature)
+        except ValueError:
             e0_missing += 1
             continue
         winner = _winner_identity(pair)
@@ -367,11 +359,12 @@ def evaluate_model(session: Session, models_dir: Path,
     model_results.append(("E1", e1_total, e1_correct, e1_missing,
                           _json({"feature_set": "base-score-only"})))
 
-    scut_features = feature_cache.latest_ready_features(session)
     train_pairs = _training_pairs(session, pair_cutoff)
     identity_ids = ({identity_id for pair in answered for identity_id in (
         pair.left_identity_id, pair.right_identity_id)}
         | {identity_id for pair in train_pairs for identity_id in pair})
+    scut_evidence = {}
+    scut_features = feature_cache.latest_ready_features(session, identity_ids, evidence=scut_evidence)
     embedding_features = {
         identity_id: decoded
         for identity_id, embedding in session.execute(
@@ -416,6 +409,7 @@ def evaluate_model(session: Session, models_dir: Path,
                 },
             },
             "stratified_pair_counts": _stratified_results(answered, strata),
+            "scut_feature_snapshot": scut_evidence,
         }),
         status="ready" if isolation["verified"] and e0_total > 0 else "blocked")
     session.add(run)

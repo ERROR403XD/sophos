@@ -110,6 +110,8 @@ class FaceScore(Base):
     base_model_version: Mapped[str | None] = mapped_column(Text)
     personalized_score: Mapped[float | None] = mapped_column(Float)
     pers_model_version: Mapped[str | None] = mapped_column(Text)
+    pers_run_id: Mapped[int | None] = mapped_column(Integer)
+    pers_input_revision: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
 
 
@@ -377,12 +379,14 @@ class FeedbackEvent(Base):
     __tablename__ = "feedback_event"
     __table_args__ = (
         Index("uq_feedback_event_request_id", "request_id", unique=True),
+        Index("ix_feedback_event_exposure_id", "exposure_id"),
         Index("ix_feedback_event_subject_type", "subject_id", "event_type"),
         Index("ix_feedback_event_created", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     request_id: Mapped[str | None] = mapped_column(Text)
+    exposure_id: Mapped[str | None] = mapped_column(Text)
     event_type: Mapped[str] = mapped_column(Text, nullable=False)
     event_value: Mapped[str] = mapped_column(Text, nullable=False)
     subject_id: Mapped[int | None] = mapped_column(Integer)
@@ -394,6 +398,94 @@ class FeedbackEvent(Base):
     replaces_event_id: Mapped[int | None] = mapped_column(Integer)
     source: Mapped[str] = mapped_column(Text, nullable=False, default="legacy")
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class PreferenceGroup(Base):
+    __tablename__ = "preference_group"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    origin: Mapped[str] = mapped_column(Text, nullable=False)
+    parent_id: Mapped[int | None] = mapped_column(Integer)
+    quarantined: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class PreferenceVideoGroup(Base):
+    __tablename__ = "preference_video_group"
+
+    video_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("preference_group.id"), nullable=False, index=True)
+
+
+class PreferenceObservation(Base):
+    __tablename__ = "preference_observation"
+
+    identity_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    embedding_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("preference_group.id"), nullable=False, index=True)
+    embedding: Mapped[bytes | None] = mapped_column(BLOB)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class PreferenceExposure(Base):
+    __tablename__ = "preference_exposure"
+    __table_args__ = (
+        Index("ix_preference_exposure_left", "left_identity_id"),
+        Index("ix_preference_exposure_right", "right_identity_id"),
+    )
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    left_identity_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    right_identity_id: Mapped[int | None] = mapped_column(Integer)
+    left_group_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    right_group_id: Mapped[int | None] = mapped_column(Integer)
+    left_stimulus_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    right_stimulus_id: Mapped[int | None] = mapped_column(Integer)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    score_exposure: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    answer: Mapped[str | None] = mapped_column(Text)
+    response_json: Mapped[str | None] = mapped_column(Text)
+    undone_at: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    answered_at: Mapped[str | None] = mapped_column(Text)
+
+
+class PreferenceUpdate(Base):
+    __tablename__ = "preference_update"
+    __table_args__ = (Index("uq_preference_update_request_id", "request_id", unique=True),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str | None] = mapped_column(Text)
+    job_id: Mapped[int | None] = mapped_column(Integer)
+    activation_job_id: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="queued")
+    candidate_version: Mapped[str | None] = mapped_column(Text)
+    candidate_hash: Mapped[str | None] = mapped_column(Text, index=True)
+    baseline_version: Mapped[str | None] = mapped_column(Text)
+    baseline_hash: Mapped[str | None] = mapped_column(Text)
+    baseline_run_id: Mapped[int | None] = mapped_column(Integer)
+    training_manifest: Mapped[str | None] = mapped_column(Text)
+    test_manifest: Mapped[str | None] = mapped_column(Text)
+    test_input: Mapped[str | None] = mapped_column(Text)
+    report: Mapped[str | None] = mapped_column(Text)
+    evaluation_run_id: Mapped[int | None] = mapped_column(Integer)
+    published_run_id: Mapped[int | None] = mapped_column(Integer)
+    error: Mapped[str | None] = mapped_column(Text)
+    tested_at: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    completed_at: Mapped[str | None] = mapped_column(Text)
+
+
+class PreferenceTestUse(Base):
+    __tablename__ = "preference_test_use"
+
+    group_id: Mapped[int] = mapped_column(ForeignKey("preference_group.id"), primary_key=True)
+    update_id: Mapped[int] = mapped_column(ForeignKey("preference_update.id"), nullable=False, index=True)
+    candidate_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
 
 
 class BlindAnnotationSession(Base):
@@ -488,6 +580,28 @@ class PreferenceEvaluationResult(Base):
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)
 
 
+class ScoringCrop(Base):
+    """不可变评分观察；逻辑对象编号允许保留重处理前的来源记录。"""
+
+    __tablename__ = "scoring_crop"
+    __table_args__ = (
+        UniqueConstraint("object_revision", "pixel_hash", "source_kind",
+                         name="uq_scoring_crop_object_pixels_source"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    identity_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    face_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    video_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    object_revision: Mapped[str] = mapped_column(Text, nullable=False)
+    source_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    crop_version: Mapped[str] = mapped_column(Text, nullable=False)
+    source_metadata: Mapped[str] = mapped_column(Text, nullable=False)
+    pixel_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    file_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
 class FeatureCacheRun(Base):
     """S4：SCUT penultimate 特征缓存；与基础分数离开运行耦合。"""
 
@@ -501,6 +615,8 @@ class FeatureCacheRun(Base):
     model_hash: Mapped[str] = mapped_column(Text, nullable=False)
     feature_schema: Mapped[str] = mapped_column(Text, nullable=False)
     input_revision: Mapped[str] = mapped_column(Text, nullable=False)
+    input_manifest: Mapped[str | None] = mapped_column(Text)
+    preprocess_version: Mapped[str | None] = mapped_column(Text)
     expected_identities: Mapped[int] = mapped_column(Integer, nullable=False)
     cached_identities: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="building")
@@ -525,6 +641,9 @@ class IdentityFeatureCache(Base):
     identity_id: Mapped[int] = mapped_column(
         ForeignKey("face_identity.id"), nullable=False)
     feature: Mapped[BLOB] = mapped_column(BLOB, nullable=False)
+    input_revision: Mapped[str | None] = mapped_column(Text)
+    crop_id: Mapped[int | None] = mapped_column(Integer)
+    feature_hash: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)
 
 
@@ -594,7 +713,24 @@ class IdentityScoreRun(Base):
         ForeignKey("face_identity.id"), primary_key=True)
     raw_score: Mapped[float | None] = mapped_column(Float)
     score: Mapped[float | None] = mapped_column(Float)
+    input_revision: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+
+
+class IncrementalIdentityScore(Base):
+    __tablename__ = "incremental_identity_score"
+
+    run_id: Mapped[int] = mapped_column(ForeignKey("score_run.id"), primary_key=True)
+    identity_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    input_revision: Mapped[str] = mapped_column(Text, primary_key=True)
+    model_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    raw_score: Mapped[float | None] = mapped_column(Float)
+    score: Mapped[float | None] = mapped_column(Float)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text, default=utcnow)
+    updated_at: Mapped[str] = mapped_column(Text, default=utcnow, onupdate=utcnow)
 
 
 class VideoScoreRun(Base):

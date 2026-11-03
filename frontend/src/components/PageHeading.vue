@@ -10,7 +10,7 @@
 <script setup>
 defineProps({ page: String })
 const titles = {
-  rate: '面容评分', pair: 'A / B 对比', blind: '盲标注', videos: '视频库',
-  analyze: '外部分析', train: '个性化训练', shadow: '提取对照', tasks: '任务中心', settings: '设置',
+  rate: '面容评分', pair: '日常偏好', blind: '历史回归', videos: '视频库',
+  analyze: '外部分析', train: '偏好更新', shadow: '提取对照', tasks: '任务中心', settings: '设置',
 }
 </script>

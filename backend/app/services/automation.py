@@ -25,6 +25,7 @@ from sqlalchemy import func, select
 
 from app.db import session as db_session_mod
 from app.db.models import Video
+from app.config import settings
 from app.services import maintenance
 from app.services import runtime_settings
 from app.services.kv import get_kv, set_kv
@@ -86,6 +87,11 @@ def tick() -> dict:
                 actions["process"] = True
         if cfg["db_auto_vacuum_enabled"] and maintenance.maybe_vacuum(db):
             actions["db_vacuum"] = True
+        from app.services import incremental_scores
+        db.commit()
+        scored = incremental_scores.reconcile_batch(db, settings.final_models_dir())
+        if scored.get("scanned"):
+            actions["incremental_scores"] = True
     return actions
 
 
