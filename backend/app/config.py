@@ -106,7 +106,9 @@ class Settings(BaseSettings):
         return self.models_dir if self.models_dir is not None else self.data_dir / "models"
 
     # ---- 聚合/训练 ----
-    topk: int = 3                            # 视频综合分取 top-K 面容
+    topk: int = 3                            # 视频综合分取 top-K 人物代表
+    video_candidate_budget: int = Field(default=6, ge=1)
+    video_dedup_cosine: float = Field(default=0.75, gt=0, le=1)
 
     # ---- R6.3：自动化（默认关闭；WebUI 设置卡片可改，见 services/automation）----
     auto_scan_enabled: bool = False          # 每天定时自动扫描工作目录

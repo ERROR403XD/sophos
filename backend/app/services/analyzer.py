@@ -29,7 +29,7 @@ import numpy as np
 
 from app.config import settings
 from app.db.models import AnalysisFace
-from app.services import frame_sampler, runtime_settings
+from app.services import aggregator, frame_sampler, runtime_settings, video_ranking
 from app.services.clustering import cap_groups, cluster_embeddings, frame_constraints, merge_groups
 from app.services.face_engine import portrait_crop
 from app.services.scorer import score_samples
@@ -115,6 +115,20 @@ def prune_old_analyses(keep: int, exclude: str | None = None) -> int:
     return removed
 
 
+def _video_summary(faces, embeddings, times):
+    policy = video_ranking.Policy.current()
+    candidates = []
+    scores = {}
+    for face, embedding, timestamps in zip(faces, embeddings, times, strict=True):
+        if aggregator.eligible(face["score"], face["n_samples"], face["quality"]):
+            key = face["index"]
+            candidates.append(video_ranking.Candidate(key, face["n_samples"], face["quality"] or 0.0,
+                                                       embedding, timestamps))
+            scores[key] = face["score"]
+    groups = video_ranking.person_groups(candidates, policy)
+    return video_ranking.top_mean(groups, scores, policy)[0]
+
+
 def analyze_video(session, job, token: str, path: str | Path, filename: str,
                   set_detail=None) -> dict:
     """完整分析一个外部视频；结果写 {analyze}/{token}/result.json 并返回。
@@ -141,6 +155,7 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
                     "faces": [], "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                                              time.gmtime())}
     group_embeddings: list[bytes] = []
+    group_times = []
     try:
         frames = frame_sampler.sample_frames(
             path, frames_dir, interval_sec=interval, ffmpeg_exe=settings.ffmpeg_exe)
@@ -196,6 +211,7 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
                     floor=settings.cap_merge_floor,
                     **constraints)
 
+            group_times = [tuple(samples[k].timestamp_sec for k in group) for group in groups]
             for gi, group in enumerate(groups):
                 ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))
                 rep = samples[ranked[0]]
@@ -236,9 +252,7 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
         scored = sorted((f for f in result["faces"] if f["score"] is not None),
                         key=lambda f: f["score"], reverse=True)
         if scored:
-            top = scored[:max(1, settings.topk)]
-            # 聚合与主链 aggregator 同口径：top-K 均值
-            result["final_score"] = round(sum(f["score"] for f in top) / len(top), 2)
+            result["final_score"] = _video_summary(result["faces"], group_embeddings, group_times)
             result["max_score"] = scored[0]["score"]
         result["n_faces"] = len(result["faces"])
         save_analysis_faces(session, token, result["faces"], group_embeddings)
@@ -352,7 +366,7 @@ def analyze_image(session, job, token: str, path: str | Path, filename: str) -> 
                     key=lambda f: f["score"], reverse=True)
     if scored:
         top = scored[:max(1, settings.topk)]
-        # 聚合与主链 aggregator 同口径：top-K 均值
+        # 单张图片只含同框人物，沿用图片 Top-K 均值。
         result["final_score"] = round(sum(f["score"] for f in top) / len(top), 2)
         result["max_score"] = scored[0]["score"]
     result["n_faces"] = len(result["faces"])

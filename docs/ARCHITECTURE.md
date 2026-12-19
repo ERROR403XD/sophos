@@ -44,7 +44,7 @@
 | `face_engine.py` | ONNX 推理统一封装：检测（SCRFD det_10g，MTCNN 可切换）→ 5 点对齐 112×112 → genderage 性别过滤 → 质量过滤（尺寸/拉普拉斯清晰度）→ MobileFaceNet 512 维 embedding | M3 |
 | `clustering.py` | 对同一视频内的女性人脸 embedding 做余弦相似度聚类（默认 0.68，可配），形成 `face_identity`（**面容库单元**：一个视频多张明显区别的面容）；每 identity 选最高质量样本为代表帧并生成缩略图 | M3 |
 | `scorer.py` | 基础颜值打分：SCUT-FBP5500 系回归模型（ONNX），输入对齐后的人脸图，输出 0-100 分；模型版本化 | M4 |
-| `aggregator.py` | 视频综合分：对视频内各 identity 的分数做 top-K（默认 3）平均，得到 `video_score`；**滚动更新**触发点见 §4 | M4 |
+| `aggregator.py`、`video_ranking.py` | 视频内按人物关联去重，按观测证据取固定数量候选，再独立计算基础分和个人分 | S5 |
 | `personalizer.py` | 用户偏好接续训练：以 embedding + base_score 等为特征，绝对评分做回归（映射 0-100）、两两对比做 pairwise logistic（§3.7），联合训练 Ridge/MLP 头；模型按版本存 `data/models/personalizer/`，带指标评估与启用/回滚 | M6 |
 | `streamer.py` | 视频在线播放：HTTP Range 流式返回源文件（mp4/webm/m4v/h264-mov 直接播；mkv/avi 等 MVP 提示不播放，M7 评估 ffmpeg 现场转码） | M2（转码 M7） |
 | `jobs.py` | 后台任务：进程内 worker 线程（单机串行，MVP 不引入 celery/redis）+ job 表记录进度；支持断点续跑 | M2 |
@@ -90,9 +90,25 @@
 3. 新个性化模型训练完成并启用 → 批量重算受影响（或全部）identity 的 `personalized_score` 与 `video_score.final_score`；
 4. 扫描发现文件消失 → video 置 `missing`，**不删除记录**（保留分数历史，可配置清理）。
 
-### 3.4 聚合公式（默认值，M4 微调）
-- `video.final_score = personalized_final`（存在且模型已启用）否则 `base_final`。
-- `*_final = mean(top-K identity 分数)`，K 默认 3；参与聚会的 identity 需满足：样本数 ≥ 2 或代表帧质量分 ≥ 阈值（过滤路人/误检，可配）。
+### 3.4 视频聚合与排行榜（S5）
+
+新构建的评分使用 `person-budget-topk-v5`。视频内的相似组是人物代理，原身份、反馈和训练分组仍各自保留。
+
+1. 代表帧须属于相同视频和身份，基础分在 0 到 100 之间，样本数大于 0。至少两次观测或代表帧质量达到 0.35 才可参加聚合。
+2. 按样本数降序、代表帧质量降序、身份编号升序处理。候选与组内每个成员的余弦相似度均须达到 `SOPHOS_VIDEO_DEDUP_COSINE`（默认 0.75）。任意两个成员的采样时间差在 `SOPHOS_MERGE_COOCCUR_TOLERANCE_SEC`（默认 0.5 秒）以内就禁止合并。向量无效或时间戳缺失、数量不符时单独保留。
+3. 每组首位作为代表。按同一证据顺序截取前 B 组，默认 `SOPHOS_VIDEO_CANDIDATE_BUDGET=6`，有效预算至少为 K。基础和个人两条路径在相同预算内独立取最高 K 分的算术平均值，保留两位小数。默认 `SOPHOS_TOPK=3`，不足 K 时按实际人数平均。相同分按身份编号升序选取。
+4. 启用个人模型后，全部合格身份都须有本次发布的有效个人分，包括预算以外和已归组的碎片。任意一项缺失时个人综合分和最终分为空。未启用时使用基础综合分。排行榜复核后分页，同分视频按视频编号降序排列。
+5. 新发布记录保存 K、预算、相似度和时间容差，输入指纹含所有关联帧的时间与归属。增量、恢复及榜单读取使用发布记录中的参数。既有发布沿用原身份 Top-K 算法。仅使用基础分的历史缓存如与现行公式有差异，须重算才会显示。视频 API 返回 `score_person_count` 和 `score_candidate_count`。外部视频分析使用同一筛选和聚合，单张图片沿用图片评分。
+
+#### 冻结回放
+
+`scripts/evaluate_video_ranking.py` 读取带 `snapshot.json` 的冻结快照和指定的 S4 模型目录。输出文件须为新文件。
+
+```sh
+python scripts/evaluate_video_ranking.py --snapshot SNAPSHOT --candidate-models MODELS --candidate-version v21 --output s5.json
+```
+
+脚本分别核对历史已发布子集和完整身份池重算结果。报告包括原始身份 Top-K、仅去重、固定预算、按候选数量校正的无放回抽样期望、Top1、线性加权 Top-K 和中位数。期望法对排序位置 i 按其进入随机 B 人子集的前 K 名的概率除以 K 加权。分数与身份数、时长的 Spearman 相关使用平均秩，正值表示数量越多或时长越长越靠前。Top100 重合数衡量换榜幅度。偏好效果需另用独立视频标签评估。
 
 ### 3.5 播放策略（R1 三档，ADR-015）
 - **扫描期**：ffprobe 探测 vcodec/acodec 入库（失败留空，播放期再试）。

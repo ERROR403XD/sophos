@@ -78,18 +78,21 @@ def _score_payload(score, publication, summary) -> dict:
             "base" if base is not None else "unavailable"),
         "score_semantics": "mean-topk-reference-percentile" if version else "base-score",
         "score_reference_run_id": run_id if version else None,
+        "score_person_count": summary["person_count"] if score else None,
+        "score_candidate_count": summary["candidate_count"] if score else None,
     }
 
 
 def _verified_rows(db, rows, publication):
     candidates = [video.id for video, score in rows if score and video.status == "done"]
-    grouped = aggregator.eligible_by_video(db, candidates) if candidates else {}
+    policy = aggregator.publication_policy(db, publication)
+    grouped = aggregator.eligible_by_video(db, candidates, load_times=policy is not None) if candidates else {}
     for video, score in rows:
         identities = grouped.get(video.id)
         summary = None
         if identities:
             personal = aggregator.current_personal_scores(identities, publication)
-            summary = aggregator.summarize(identities, personal)
+            summary = aggregator.summarize(identities, personal, policy)
         yield video, _score_payload(score, publication, summary)
 
 

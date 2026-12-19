@@ -11,7 +11,6 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.db.models import (
     Face,
     FaceIdentity,
@@ -25,7 +24,6 @@ from app.db.models import (
 from app.services import aggregator, personalizer, scoring_inputs
 
 ACTIVE_RUN_KEY = "active_score_run_id"
-AGGREGATION_VERSION = "complete-personal-independent-topk-v4"
 RANKING_VERSION = "average-rank-percentile-v2"
 LEGACY_AGGREGATION_VERSION = "legacy-direct-fields-v1"
 LEGACY_RANKING_VERSION = "legacy-published-values-v1"
@@ -51,7 +49,8 @@ def active_run_id(session: Session) -> int | None:
 
 def _input_revision(session: Session) -> str:
     # 指纹覆盖实际输入值，不能用 count/max 代替内容版本。
-    policy = {"topk": settings.topk, "quality_floor": aggregator.QUALITY_FLOOR}
+    policy = {"aggregation": aggregator.version(aggregator.Policy.current()),
+              "quality_floor": aggregator.QUALITY_FLOOR}
     digest = hashlib.sha256(_json(policy).encode())
     rows = session.execute(select(
         FaceIdentity.id, FaceIdentity.video_id, FaceIdentity.n_samples,
@@ -65,7 +64,12 @@ def _input_revision(session: Session) -> str:
         values = list(row)
         values[4] = hashlib.sha256(values[4]).hexdigest() if values[4] is not None else None
         digest.update((_json(values) + "\n").encode())
-    return "v3:" + digest.hexdigest()
+    # 任意成员的帧归属改变都可能取消或引入同框冲突。
+    frames = session.execute(select(Face.video_id, Face.identity_id, Face.timestamp_sec)
+                             .where(Face.identity_id.is_not(None)).order_by(Face.id)).yield_per(CHUNK_SIZE)
+    for frame in frames:
+        digest.update((_json(list(frame)) + "\n").encode())
+    return "v4:" + digest.hexdigest()
 
 
 def _model_contract(version: str, model: dict) -> dict:
@@ -95,7 +99,7 @@ def build_score_run(session: Session, models_dir: Path, version: str, *,
             select(FaceIdentity.video_id).distinct().subquery())).scalar_one()
     run = ScoreRun(
         status="building", input_revision=_input_revision(session),
-        aggregation_version=AGGREGATION_VERSION,
+        aggregation_version=aggregator.version(aggregator.Policy.current()),
         ranking_version=RANKING_VERSION,
         expected_identities=expected_identities,
         expected_videos=expected_videos, **contract)
@@ -185,6 +189,7 @@ def _validate_identity_run(session: Session, run: ScoreRun) -> None:
 
 
 def _build_video_results(session: Session, run: ScoreRun) -> None:
+    policy = aggregator.parse_policy(run.aggregation_version)
     score_map = dict(session.execute(
         select(IdentityScoreRun.identity_id, IdentityScoreRun.score)
         .where(IdentityScoreRun.run_id == run.id)).all())
@@ -194,7 +199,7 @@ def _build_video_results(session: Session, run: ScoreRun) -> None:
     for start in range(0, len(video_ids), CHUNK_SIZE):
         grouped = aggregator.eligible_by_video(session, video_ids[start:start + CHUNK_SIZE])
         for video_id, rows in grouped.items():
-            summary = aggregator.summarize(rows, score_map)
+            summary = aggregator.summarize(rows, score_map, policy)
             session.add(VideoScoreRun(
                 run_id=run.id, video_id=video_id, final_score=summary["personalized"],
                 base_final=summary["base"], personalized_final=summary["personalized"],
@@ -359,7 +364,8 @@ def materialize_run(session: Session, run_id: int,
     run = session.get(ScoreRun, run_id)
     if run is None or run.status != "ready":
         raise ValueError("score run is not ready for activation")
-    if run.input_revision != _input_revision(session):
+    if (run.aggregation_version != aggregator.version(aggregator.Policy.current())
+            or run.input_revision != _input_revision(session)):
         raise ValueError("score run input revision is stale")
 
     identity_rows = session.execute(

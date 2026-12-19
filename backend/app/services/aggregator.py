@@ -1,26 +1,47 @@
-"""视频综合分聚合与滚动更新（M4 实现）。
-
-设计（docs/ARCHITECTURE.md §3.3/§3.4）：
-- 聚合：启用个人模型后只发布完整个人分，未就绪为 null；未启用时用基础分
-- *_final = mean(top-K identity 分数)，K=SOPHOS_TOPK 默认 3
-- 路人过滤：identity 需满足 n_samples>=2 或代表帧质量分 >= QUALITY_FLOOR(0.35)
-- 滚动更新触发点：视频处理完成（M4）、新评分/新模型启用（M6 接 dirty 重算）
-"""
+"""视频综合分。合格身份先做同框约束去重，再按固定预算独立聚合基础和个人分。"""
 from __future__ import annotations
 
 import json
+from collections import defaultdict
+from dataclasses import asdict
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import settings
-from app.db.models import Face, FaceIdentity, FaceScore, VideoScore
+from app.db.models import Face, FaceIdentity, FaceScore, ScoreRun, VideoScore
 from app.services import scoring_inputs
+from app.services.video_ranking import Candidate, Policy, person_groups, top_mean
 
 QUALITY_FLOOR = 0.35  # 代表帧质量下限（低于此且样本数<2 的面容视为路人/误检）
+VERSION = "person-budget-topk-v5"
 
 
-def eligible_by_video(session: Session, video_ids: list[int]) -> dict:
+def version(policy: Policy) -> str:
+    return VERSION + ":" + json.dumps(asdict(policy), sort_keys=True, separators=(",", ":"))
+
+
+def publication_policy(session: Session, publication) -> Policy | None:
+    """历史发布仍按当时的身份 Top-K 复核。新版快照固定预算和去重参数。"""
+    _, run_id = publication
+    if run_id is None:
+        return Policy.current()
+    run = session.get(ScoreRun, run_id)
+    return parse_policy(run.aggregation_version) if run else None
+
+
+def parse_policy(value: str) -> Policy | None:
+    if value.startswith(VERSION + ":"):
+        return Policy(**json.loads(value.split(":", 1)[1]))
+    return None
+
+
+def eligible(base, samples, quality) -> bool:
+    return (scoring_inputs.valid_score(base) and samples > 0
+            and (quality is None or 0 <= quality <= 1)
+            and (samples >= 2 or (quality or 0.0) >= QUALITY_FLOOR))
+
+
+def eligible_by_video(session: Session, video_ids: list[int], *, load_times: bool = True) -> dict:
     """批量复核当前身份及代表帧归属。全量发布、滚动更新和排行共用。"""
     grouped = {video_id: [] for video_id in video_ids}
     rows = session.execute(
@@ -33,41 +54,56 @@ def eligible_by_video(session: Session, video_ids: list[int]) -> dict:
         .order_by(FaceIdentity.id)
         .execution_options(populate_existing=True))
     for identity, score, quality in rows:
-        if (scoring_inputs.valid_score(score.base_score) and identity.n_samples > 0
-                and (quality is None or 0 <= quality <= 1)
-                and (identity.n_samples >= 2 or (quality or 0.0) >= QUALITY_FLOOR)):
+        if eligible(score.base_score, identity.n_samples, quality):
             grouped[identity.video_id].append((identity, score, quality))
-    return grouped
+    times = defaultdict(list)
+    multiple = [video_id for video_id, items in grouped.items() if len(items) > 1]
+    if load_times and multiple:
+        for video_id, identifier, timestamp in session.execute(
+                select(Face.video_id, Face.identity_id, Face.timestamp_sec)
+                .where(Face.video_id.in_(multiple), Face.identity_id.is_not(None))):
+            times[video_id, identifier].append(timestamp)
+    return {video_id: [(identity, score, quality, tuple(times.get((video_id, identity.id), ())))
+                       for identity, score, quality in items] for video_id, items in grouped.items()}
 
 
 def current_personal_scores(rows, publication) -> dict[int, float]:
     return {identity.id: score.personalized_score
-            for identity, score, quality in rows
+            for identity, score, quality, _ in rows
             if scoring_inputs.current_score(identity, score, quality, *publication)}
 
 
-def summarize(rows, personal: dict[int, float]) -> dict:
-    """基础、个人独立取 Top-K。个人分必须覆盖全部合格身份。"""
-    topk = max(1, settings.topk)
-    base_picked = sorted(rows, key=lambda row: row[1].base_score, reverse=True)[:topk]
-    base = (round(sum(score.base_score for _, score, _ in base_picked) / len(base_picked), 2)
-            if base_picked else None)
-    scored = [row for row in rows if scoring_inputs.valid_score(
-        personal.get(row[0].id), personal=True)]
+def summarize(rows, personal: dict[int, float], policy: Policy | None) -> dict:
+    """完整性按全部合格身份检查，不能通过截断或去重隐藏缺失分数。"""
+    base_scores = {identity.id: score.base_score for identity, score, _, _ in rows}
+    by_id = {row[0].id: row for row in rows}
+    if policy is None:
+        current = Policy.current()
+        policy = Policy(current.topk, max(current.topk, len(rows)), current.cosine, current.tolerance)
+        groups = [[identifier] for identifier in base_scores]
+    else:
+        candidates = [Candidate(identity.id, identity.n_samples, quality or 0.0,
+                                identity.mean_embedding, times)
+                      for identity, _, quality, times in rows]
+        groups = person_groups(candidates, policy)
+    base, base_picked = top_mean(groups, base_scores, policy)
+    scored = sum(scoring_inputs.valid_score(personal.get(key), personal=True) for key in by_id)
     picked = base_picked
     personalized = None
-    if scored and len(scored) == len(rows):
-        picked = sorted(scored, key=lambda row: personal[row[0].id], reverse=True)[:topk]
-        personalized = round(sum(personal[identity.id] for identity, _, _ in picked) / len(picked), 2)
+    if scored and scored == len(rows):
+        personalized, picked = top_mean(groups, personal, policy)
+    members = {group[0]: group for group in groups}
     detail = [
-        {"identity_id": identity.id, "base_score": score.base_score,
-         "personalized_score": personal[identity.id] if personalized is not None else None,
-         "n_samples": identity.n_samples}
-        for identity, score, _ in picked
+        {"identity_id": key, "base_score": base_scores[key],
+         "personalized_score": personal[key] if personalized is not None else None,
+         "n_samples": by_id[key][0].n_samples, "group_identity_ids": members[key],
+         "person_count": len(groups), "candidate_count": min(len(groups), policy.budget)}
+        for key in picked
     ]
     return {"base": base, "personalized": personalized, "eligible": len(rows),
-            "scored": len(scored), "detail": detail,
-            "base_version": base_picked[0][1].base_model_version if base_picked else "none"}
+            "scored": scored, "detail": detail, "person_count": len(groups),
+            "candidate_count": min(len(groups), policy.budget),
+            "base_version": by_id[base_picked[0]][1].base_model_version if base_picked else "none"}
 
 
 def recompute_video(session: Session, video_id: int, commit: bool = True) -> dict:
@@ -75,8 +111,9 @@ def recompute_video(session: Session, video_id: int, commit: bool = True) -> dic
     session.flush()
     publication = scoring_inputs.verified_publication(session)
     active_model, run_id = publication
-    rows = eligible_by_video(session, [video_id])[video_id]
-    summary = summarize(rows, current_personal_scores(rows, publication))
+    policy = publication_policy(session, publication)
+    rows = eligible_by_video(session, [video_id], load_times=policy is not None)[video_id]
+    summary = summarize(rows, current_personal_scores(rows, publication), policy)
     final = summary["personalized"] if active_model else summary["base"]
     row = session.get(VideoScore, video_id)
     if row is None:
