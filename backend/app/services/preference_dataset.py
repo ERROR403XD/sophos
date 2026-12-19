@@ -37,6 +37,8 @@ def build(session: Session, models_dir) -> dict:
     for identifier in identifiers:
         if session.get(FaceIdentity, identifier) is not None:
             preference_partitions.assign(session, identifier, generation=generation)
+    aliases = preference_partitions.group_aliases(session)
+    consumed = preference_partitions.consumed_roots(session, aliases)
     objects = {}
     for start in range(0, len(identifiers), 500):
         rows = session.execute(select(FaceIdentity, FaceScore, Face.quality_score, PreferenceGroup)
@@ -46,6 +48,8 @@ def build(session: Session, models_dir) -> dict:
             .join(PreferenceGroup, PreferenceGroup.id == PreferenceVideoGroup.group_id)
             .where(FaceIdentity.id.in_(identifiers[start:start + 500])))
         for identity, score, quality, group in rows:
+            if group.id in aliases:
+                group = session.get(PreferenceGroup, aliases[group.id])
             values = scoring_inputs.feature(identity, score, quality, preference_learning.FEATURE_DIM)
             if values is not None and not 0 <= values[512] <= 1:
                 values = None
@@ -71,6 +75,9 @@ def build(session: Session, models_dir) -> dict:
             excluded["cross_partition"] += 1
             return None
         role = next(iter(roles))
+        if role == "training" and any(record["group_id"] in consumed for record in records):
+            excluded["previously_tested_group"] += 1
+            return None
         if event is not None and event.id in replaced:
             excluded["undone"] += 1
             return None
@@ -81,6 +88,19 @@ def build(session: Session, models_dir) -> dict:
                 or exposure.source != "random" or any(record["origin"] != "prospective" for record in records)):
             excluded["not_random_prospective_blind_feedback"] += 1
             return None
+        if role == "fresh_test":
+            bound = {exposure.left_identity_id: exposure.left_group_id,
+                     exposure.right_identity_id: exposure.right_group_id}
+            if any(i not in bound or aliases.get(bound[i], bound[i]) != objects[i]["group_id"]
+                   for i in identity_ids):
+                excluded["exposure_group_changed"] += 1
+                return None
+            if len(identity_ids) == 2 and event.legacy_pair_id is not None:
+                winner = {"prefer_left": exposure.left_identity_id,
+                          "prefer_right": exposure.right_identity_id}.get(exposure.answer)
+                if winner != identity_ids[0]:
+                    excluded["exposure_answer_mismatch"] += 1
+                    return None
         if any(record["feature"] is None for record in records):
             excluded[f"{role}_missing_feature"] += 1
             return None

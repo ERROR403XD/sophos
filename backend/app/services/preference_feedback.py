@@ -5,6 +5,7 @@ import hashlib
 import json
 import random
 import uuid
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -12,9 +13,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.db.models import (FaceIdentity, FeedbackEvent, PairComparison, PreferenceExposure,
-                           StimulusRevision, UserRating, utcnow)
-from app.services import blind_annotations, feedback_events, preference_partitions as partitions
+from app.db.models import (FaceIdentity, FaceScore, FeedbackEvent, PairComparison, PreferenceExposure,
+                           PreferenceGroup, PreferenceVideoGroup, StimulusRevision, UserRating,
+                           Video, utcnow)
+from app.services import (blind_annotations, feedback_events, preference_partitions as partitions,
+                          scoring_inputs, thumbs)
 
 SINGLE_ANSWERS = {"like", "dislike", "skip", "unclear", "score"}
 PAIR_ANSWERS = {"prefer_left", "prefer_right", "both_like", "both_dislike", "tie", "unclear", "skip"}
@@ -28,53 +31,136 @@ def _stimulus(session: Session, identity_id: int) -> StimulusRevision:
     return stimulus
 
 
+def _activity(session: Session):
+    """按当前根组合并已展示次数。撤销、跳过和待答都已实际展示过。"""
+    aliases = partitions.group_aliases(session)
+    counts = Counter()
+    for column in (PreferenceExposure.left_group_id, PreferenceExposure.right_group_id):
+        for group_id, count in session.execute(select(column, func.count())
+                                               .where(column.is_not(None)).group_by(column)):
+            counts[aliases.get(group_id, group_id)] += count
+    consumed = partitions.consumed_roots(session, aliases)
+    return counts, consumed
+
+
+def _candidate_videos(session: Session, generation: dict, unseen, counts, consumed):
+    """同一已知组只抽一张票。未分组视频以预分配用途排队，最终用途以近邻检查为准。"""
+    rows = session.execute(
+        select(Video.id, Video.created_at, PreferenceVideoGroup.group_id,
+               PreferenceGroup.role, PreferenceGroup.quarantined)
+        .outerjoin(PreferenceVideoGroup, PreferenceVideoGroup.video_id == Video.id)
+        .outerjoin(PreferenceGroup, PreferenceGroup.id == PreferenceVideoGroup.group_id)
+        .where(Video.status == "done", select(FaceIdentity.id).where(
+            FaceIdentity.video_id == Video.id, unseen).exists()))
+    buckets = {True: defaultdict(list), False: defaultdict(list)}
+    for video_id, created_at, group_id, role, quarantined in rows:
+        if quarantined or role == "regression" or group_id in consumed:
+            continue
+        prospective = partitions.is_prospective(video_id, created_at, generation)
+        fresh = (role == "fresh_test" if role else
+                 prospective and partitions._role(generation["seed"], video_id, True) == "fresh_test")
+        if fresh and (not prospective or counts[group_id]):
+            continue
+        buckets[fresh][group_id or -video_id].append(video_id)
+    return buckets
+
+
+def _sample_group(session: Session, videos, unseen, generation):
+    for video_id in videos:
+        identities = session.scalars(select(FaceIdentity.id).where(
+            FaceIdentity.video_id == video_id, unseen).order_by(func.random()))
+        for identifier in identities:
+            if not thumbs.thumb_path(identifier).is_file():
+                continue
+            group = partitions.assign(session, identifier, generation=generation)
+            if group.quarantined or group.role == "regression":
+                return None
+            if group.role == "fresh_test":
+                base = session.scalar(select(FaceScore.base_score).where(
+                    FaceScore.identity_id == identifier))
+                embedding = session.get(FaceIdentity, identifier).mean_embedding
+                if not scoring_inputs.valid_score(base) or partitions._decode(embedding) is None:
+                    continue
+            return identifier, group
+    return None
+
+
+def _candidates(session: Session, bucket, unseen, generation, counts):
+    rng = random.SystemRandom()
+    keys = list(bucket)
+    rng.shuffle(keys)
+    keys.sort(key=lambda key: counts[key])
+    for key in keys:
+        videos = bucket[key]
+        rng.shuffle(videos)
+        candidate = _sample_group(session, videos, unseen, generation)
+        if candidate is not None:
+            yield candidate
+
+
+def _pick_pair(session: Session, available, source, fresh):
+    counts, consumed = _activity(session)
+    by_role = defaultdict(dict)
+    for group_id, identifier in available.items():
+        group = partitions.root_group(session, group_id)
+        if group.quarantined or group.id in consumed or (group.role == "fresh_test") != fresh:
+            continue
+        if fresh and (counts[group.id] or group.origin != "prospective"):
+            continue
+        by_role[group.role].setdefault(group.id, identifier)
+    for candidates in by_role.values():
+        if len(candidates) < 2:
+            continue
+        left, *others = candidates.values()
+        if source == "random":
+            return [left, others[0]]
+        vector = partitions._decode(session.get(FaceIdentity, left).mean_embedding)
+
+        def similarity(identifier):
+            other = partitions._decode(session.get(FaceIdentity, identifier).mean_embedding)
+            return float(vector @ other) if vector is not None and other is not None else 1.0
+
+        return [left, min(others, key=similarity)]
+    return None
+
+
 def _choose(session: Session, mode: str, source: str, generation: dict) -> list[int]:
     exposed = select(PreferenceExposure.left_identity_id).union(
         select(PreferenceExposure.right_identity_id).where(
             PreferenceExposure.right_identity_id.is_not(None)))
-    candidates = list(session.scalars(select(FaceIdentity.id).where(
-        FaceIdentity.id.not_in(exposed)).order_by(func.random()).limit(128)))
-    available = []
-    for identity_id in candidates:
-        group = partitions.assign(session, identity_id, generation=generation)
-        if group.quarantined:
-            continue
-        try:
-            _stimulus(session, identity_id)
-        except LookupError:
-            continue
-        available.append((identity_id, group.id))
-        if mode == "single":
-            return [identity_id]
-        if source == "random":
-            compatible = [(candidate_id, partitions.root_group(session, group_id))
-                          for candidate_id, group_id in available[:-1]]
-            current = partitions.root_group(session, group.id)
-            for candidate_id, candidate_group in compatible:
-                if (not current.quarantined and not candidate_group.quarantined
-                        and current.role == candidate_group.role):
-                    return [candidate_id, identity_id]
-        elif len(available) >= 16:
-            break
-    available = [(identity_id, partitions.root_group(session, group_id))
-                 for identity_id, group_id in available]
-    available = [(identity_id, group) for identity_id, group in available if not group.quarantined]
-    for left_id, left_group in available:
-        compatible = [(identity_id, group) for identity_id, group in available
-                      if identity_id != left_id and group.role == left_group.role]
-        if not compatible:
-            continue
-        if source == "diverse":
-            left = partitions._decode(session.get(FaceIdentity, left_id).mean_embedding)
+    unseen = FaceIdentity.id.not_in(exposed)
+    counts, consumed = _activity(session)
+    buckets = _candidate_videos(session, generation, unseen, counts, consumed)
+    fresh_first = False
+    if mode == "pair" and source == "random":
+        previous = session.scalar(select(func.count()).select_from(PreferenceExposure).where(
+            PreferenceExposure.source == "random", PreferenceExposure.right_identity_id.is_not(None)))
+        fresh_first = previous % settings.preference_fresh_pair_interval == 0
 
-            def diversity(candidate):
-                identity_id, group = candidate
-                right = partitions._decode(session.get(FaceIdentity, identity_id).mean_embedding)
-                similarity = float(np.dot(left, right)) if left is not None and right is not None else 1.0
-                return group.id == left_group.id, similarity
-
-            compatible.sort(key=diversity)
-        return [left_id, compatible[0][0]]
+    # 预分配只影响查找顺序。新发现的近邻可能改变用途、合并组或触发隔离。
+    pools = {True: {}, False: {}}
+    for fresh in (fresh_first, not fresh_first):
+        candidates = _candidates(session, buckets[fresh], unseen, generation, counts)
+        for identifier, group in candidates:
+            actual = group.role == "fresh_test"
+            if group.id in consumed or (actual and counts[group.id]):
+                continue
+            if mode == "single":
+                return [identifier]
+            if group.id in pools[actual]:
+                continue
+            pools[actual][group.id] = identifier
+            if actual != fresh or len(pools[fresh]) < (2 if source == "random" else 16):
+                continue
+            pair = _pick_pair(session, pools[fresh], source, fresh)
+            if pair:
+                return pair
+        # 多样性池允许不足 16 组。近邻重新归组后也要检查另一用途的候选。
+        for available in (fresh, not fresh):
+            if len(pools[available]) >= 2:
+                pair = _pick_pair(session, pools[available], source, available)
+                if pair:
+                    return pair
     raise LookupError("no eligible unseen feedback item in the sampled pool")
 
 

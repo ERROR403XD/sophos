@@ -355,3 +355,39 @@ def test_real_ready_gate_accepts_both_api_entry_points(client, db, tmp_path, pre
     assert result["status"] == "done", result
     latest = client.get(f"/api/preference/updates/{prepared.id}").json()
     assert latest["status"] == "published" and latest["published_run_id"] is not None
+
+
+def test_update_uses_late_stratum_and_freezes_only_selected_roots(db, tmp_path):
+    seed_feedback(db, tmp_path, count=350)
+    for index in range(350):
+        exposure = db.get(PreferenceExposure, f"fresh_test-{index}")
+        for identifier, base in zip((exposure.left_identity_id, exposure.right_identity_id),
+                                    (40, 60) if index < 300 else (50, 55)):
+            db.query(FaceScore).filter_by(identity_id=identifier).one().base_score = base
+    db.commit()
+    update = new_update(db)
+    result = updates.run(db, tmp_path, update.id)
+    assert result["status"] == "ready"
+    report = result["report"]
+    assert report["cohort"]["pool_pairs"] == 350
+    assert report["cohort"]["selected_pairs"] == 300
+    assert report["structure"]["near"]["pairs"] >= 20
+    assert report["structure"]["far"]["pairs"] >= 20
+    frozen = json.loads(update.test_manifest)
+    train = json.loads(update.training_manifest)
+    used = set(db.scalars(select(PreferenceTestUse.group_id)))
+    assert used == set(frozen["group_ids"])
+    assert len(used) == 600 and used.isdisjoint(train["group_ids"])
+    assert frozen["selection"] == report["cohort"]
+    assert scoring_inputs.active_publication(db) == (None, None)
+
+
+def test_missing_base_blocks_update_before_any_consumption(db, tmp_path):
+    seed_feedback(db, tmp_path, count=2)
+    missing = db.get(PreferenceExposure, "fresh_test-0").right_identity_id
+    db.query(FaceScore).filter_by(identity_id=missing).one().base_score = None
+    db.commit()
+    result = updates.run(db, tmp_path, new_update(db).id)
+    assert result["status"] == "keep_current"
+    assert result["report"]["reasons"] == ["fresh_test_missing_base"]
+    assert db.query(PreferenceTestUse).count() == 0

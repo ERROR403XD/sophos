@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -110,6 +111,8 @@ class Settings(BaseSettings):
     # ---- R6.3：自动化（默认关闭；WebUI 设置卡片可改，见 services/automation）----
     auto_scan_enabled: bool = False          # 每天定时自动扫描工作目录
     auto_scan_time: str = "03:00"            # 自动扫描每日触发时刻（HH:mm 本地时间，错过当天补跑一次）
+    # 每 N 次随机双张优先分配一次独立新鲜测试对，缺额回退到普通候选。
+    preference_fresh_pair_interval: int = Field(default=4, ge=1)
     prefer_isolated_training_pairs: bool = True  # 普通对比优先使用未进入盲标注的身份
     auto_process_enabled: bool = False       # 自动处理面容（发现 pending 视频即起处理链，与自动扫描联动）
     db_auto_vacuum_enabled: bool = True      # 任务空闲且空闲页显著时自动收缩数据库

@@ -243,13 +243,16 @@ def _isolated_identity_rows(session: Session, sample_size: int) -> dict[int, dic
         .union(select(BlindAnnotationPair.high_identity_id))
         .subquery()
     )
+    # 先在轻量 ID 集合中轮换，再读取入选对象的评分。
+    sampled = (select(FaceIdentity.id)
+               .where(~FaceIdentity.id.in_(select(used_in_blind)))
+               .where(FaceIdentity.video_id.not_in(excluded_videos))
+               .order_by(func.random()).limit(max(2, sample_size)))
     rows = session.execute(
         select(FaceIdentity.id, FaceIdentity.video_id,
                FaceScore.base_score, FaceScore.personalized_score)
         .outerjoin(FaceScore, FaceScore.identity_id == FaceIdentity.id)
-        .where(~FaceIdentity.id.in_(select(used_in_blind)))
-        .where(FaceIdentity.video_id.not_in(excluded_videos))
-        .limit(max(2, sample_size))
+        .where(FaceIdentity.id.in_(sampled))
     ).all()
     return {
         row.id: {
@@ -280,6 +283,8 @@ def _training_pair_tier(score_a: float | None, score_b: float | None) -> int:
 
 def _pick_isolated_training(session: Session) -> tuple[int, int] | None:
     from app.config import settings
+    from app.db.models import KVSetting
+    from app.services import preference_partitions as partitions
 
     rows = _isolated_identity_rows(session, max(50, settings.pair_sample_size))
     ids = list(rows)
@@ -299,8 +304,22 @@ def _pick_isolated_training(session: Session) -> tuple[int, int] | None:
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[1], item[0]))
-    _, _, id_a, id_b = candidates[0]
-    return id_a, id_b
+    if session.get(KVSetting, partitions.GENERATION_KEY) is None:
+        return candidates[0][2:]
+    generation = partitions.initialize(session)
+    blocked = set()
+    for _, _, id_a, id_b in candidates:
+        if id_a in blocked or id_b in blocked:
+            continue
+        # 未绑定视频可能与已有留出组相似，两个对象分组完成后再检查当前根组。
+        groups = [partitions.assign(session, i, generation=generation) for i in (id_a, id_b)]
+        for identifier, group in zip((id_a, id_b), groups):
+            root = partitions.root_group(session, group.id)
+            if root.role != "training" or root.quarantined:
+                blocked.add(identifier)
+        if id_a not in blocked and id_b not in blocked:
+            return id_a, id_b
+    return None
 
 
 def _pair_triu_index(n: int, i: int, j: int) -> int:

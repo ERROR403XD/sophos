@@ -11,6 +11,7 @@ PROTOCOL = "preference-release-v1"
 MIN_PAIRS = 100
 MIN_STRATUM_PAIRS = 20
 MAX_PAIRS = 300
+COHORT_POLICY = "independent-stratified-v2"
 MIN_EFFECTIVE_GROUPS = 12
 CONFIDENCE = 1 - 0.05 / 6
 MAX_STRATUM_REGRESSION = 0.03
@@ -23,6 +24,58 @@ POLICY = {"protocol": PROTOCOL, "primary_metric": "explicit-pair-accuracy",
           "overall_weight": 1.0, "strata_role": "noninferiority-safety-check",
           "expected_gain_is_not_a_release_threshold": True,
           "fresh_groups_may_be_consumed_once": True}
+
+
+def select_cohort(fresh: dict, consumed: set[int]) -> tuple[list[dict], dict]:
+    """先为近分、远分保留名额，再按代际固定随机顺序补齐。每个根组至多参加一对。"""
+    groups = dict(zip(fresh["identity_ids"], fresh["group_ids"], strict=True))
+    bases = dict(zip(fresh["identity_ids"], fresh["base_scores"], strict=True))
+    seed = fresh["manifest"]["generation"]["seed"]
+    candidates = []
+    skipped_consumed = same_group = missing_base = 0
+    for sample in fresh["manifest"]["labels"]["pairs"]:
+        if sample["target"] == 0.5:
+            continue
+        left, right = sample["identity_ids"]
+        endpoints = {groups[left], groups[right]}
+        if endpoints & consumed:
+            skipped_consumed += 1
+            continue
+        if len(endpoints) < 2:
+            same_group += 1
+            continue
+        if any(bases[i] is None or not 0 <= bases[i] <= 100 for i in (left, right)):
+            missing_base += 1
+            continue
+        near = abs(bases[left] - bases[right]) < NEAR_GAP
+        # 不使用左右胜负、预测、模型或请求编号。重试同一批数据得到同一顺序。
+        priority = preference_protocol.digest([COHORT_POLICY, seed, sample["event_id"], sample["pair_id"]])
+        candidates.append((priority, near, endpoints, sample))
+
+    report = {"policy": COHORT_POLICY, "pool_pairs": len(candidates),
+              "consumed_pairs": skipped_consumed, "same_group_pairs": same_group,
+              "missing_base_pairs": missing_base}
+    if missing_base:
+        # 有效测试池中存在缺失原始分时禁止选择性删样。
+        return [], report
+    candidates.sort(key=lambda row: row[0])
+    strata = {near: [row for row in candidates if row[1] == near] for near in (True, False)}
+    selected = []
+    used = set()
+
+    def take(rows, limit):
+        for _, _, endpoints, sample in rows:
+            if len(selected) >= limit:
+                break
+            if used.isdisjoint(endpoints):
+                used.update(endpoints)
+                selected.append(sample)
+
+    for rows in sorted(strata.values(), key=len):
+        take(rows, len(selected) + MIN_STRATUM_PAIRS)
+    take(candidates, MAX_PAIRS)
+    report.update(selected_pairs=len(selected), independent_groups=len(used))
+    return selected, report
 
 
 def pair_rows(batch: dict, candidate: np.ndarray | None = None,

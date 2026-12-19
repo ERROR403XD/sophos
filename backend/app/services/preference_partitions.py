@@ -11,7 +11,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.db.models import (BlindAnnotationPair, FaceIdentity, FeedbackEvent, KVSetting, PairComparison,
-                           PreferenceGroup, PreferenceObservation, PreferenceVideoGroup,
+                           PreferenceGroup, PreferenceObservation, PreferenceTestUse, PreferenceVideoGroup,
                            UserRating, Video, utcnow)
 from app.services import preference_protocol
 
@@ -53,6 +53,35 @@ def root_group(session: Session, group_id: int) -> PreferenceGroup:
             return group
         group_id = group.parent_id
     raise ValueError("cyclic preference group")
+
+
+def group_aliases(session: Session) -> dict[int, int]:
+    """批量追溯已合并的组。曝光和测试消费仍保留当时的组号。"""
+    parents = dict(session.execute(select(PreferenceGroup.id, PreferenceGroup.parent_id)
+                                   .where(PreferenceGroup.parent_id.is_not(None))).all())
+    for start in parents:
+        root = start
+        seen = set()
+        while root in parents:
+            if root in seen:
+                raise ValueError("cyclic preference group")
+            seen.add(root)
+            root = parents[root]
+        parents[start] = root
+    return parents
+
+
+def consumed_roots(session: Session, aliases: dict[int, int]) -> dict[int, set[int]]:
+    consumed = {}
+    for group_id, update_id in session.execute(select(PreferenceTestUse.group_id,
+                                                       PreferenceTestUse.update_id)):
+        consumed.setdefault(aliases.get(group_id, group_id), set()).add(update_id)
+    return consumed
+
+
+def is_prospective(video_id: int, created_at: str, generation: dict) -> bool:
+    return bool(video_id > generation["video_cutoff"] and created_at
+                and created_at > generation["created_at"])
 
 
 def _remember(session: Session, identity: FaceIdentity, group_id: int) -> None:
@@ -156,12 +185,11 @@ def assign(session: Session, identity_id: int, *, generation: dict | None = None
     if identity is None:
         raise LookupError("face identity not found")
     video = session.get(Video, identity.video_id)
-    prospective = bool(video and video.id > generation["video_cutoff"]
-                       and video.created_at and video.created_at > generation["created_at"])
+    prospective = bool(video and is_prospective(video.id, video.created_at, generation))
     binding = session.get(PreferenceVideoGroup, identity.video_id, populate_existing=True)
     embedding_hash = hashlib.sha256(identity.mean_embedding or b"").hexdigest()
     known = session.get(PreferenceObservation, (identity_id, embedding_hash))
-    if binding is not None and known is not None:
+    if binding is not None and known is not None and known.group_id == binding.group_id:
         return root_group(session, binding.group_id)
     neighbors = set()
     vector = _decode(identity.mean_embedding)
@@ -175,6 +203,8 @@ def assign(session: Session, identity_id: int, *, generation: dict | None = None
                 neighbors.add(chunk[int(offset)].group_id)
     if binding is not None:
         neighbors.add(binding.group_id)
+    if known is not None:
+        neighbors.add(known.group_id)
     if neighbors:
         group = _merge(session, neighbors)
     else:
@@ -235,6 +265,10 @@ def synchronize_training_boundary(session: Session) -> None:
 
 
 def excluded_video_ids(session: Session) -> set[int]:
-    return set(session.scalars(select(PreferenceVideoGroup.video_id).join(
-        PreferenceGroup, PreferenceGroup.id == PreferenceVideoGroup.group_id).where(
-            (PreferenceGroup.role != "training") | (PreferenceGroup.quarantined != 0))))
+    aliases = group_aliases(session)
+    blocked = set(consumed_roots(session, aliases))
+    blocked.update(session.scalars(select(PreferenceGroup.id).where(
+        (PreferenceGroup.role != "training") | (PreferenceGroup.quarantined != 0))))
+    blocked.update(alias for alias, root in aliases.items() if root in blocked)
+    return set(session.scalars(select(PreferenceVideoGroup.video_id).where(
+        PreferenceVideoGroup.group_id.in_(blocked))))

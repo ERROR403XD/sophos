@@ -105,11 +105,7 @@ def _validate_manifest(session: Session, manifest: dict) -> set[int]:
 
 
 def _consumed_roots(session: Session) -> dict[int, set[int]]:
-    consumed = {}
-    for used in session.scalars(select(PreferenceTestUse)):
-        root = partitions.root_group(session, used.group_id).id
-        consumed.setdefault(root, set()).add(used.update_id)
-    return consumed
+    return partitions.consumed_roots(session, partitions.group_aliases(session))
 
 
 def _baseline(session: Session, models_dir: Path, update: PreferenceUpdate) -> dict | None:
@@ -137,11 +133,7 @@ def _candidate(models_dir: Path, update: PreferenceUpdate) -> dict:
 def _cohort(session: Session, fresh: dict) -> dict:
     consumed = _consumed_roots(session)
     positions = {identifier: index for index, identifier in enumerate(fresh["identity_ids"])}
-    labels = [sample for sample in fresh["manifest"]["labels"]["pairs"] if sample["target"] != 0.5
-              and not any(fresh["group_ids"][positions[identifier]] in consumed
-                          for identifier in sample["identity_ids"])]
-    labels.sort(key=lambda sample: (sample["event_id"], sample["pair_id"]))
-    labels = labels[:release.MAX_PAIRS]
+    labels, selection = release.select_cohort(fresh, set(consumed))
     identifiers = sorted({identifier for sample in labels for identifier in sample["identity_ids"]})
     selected = [positions[identifier] for identifier in identifiers]
     remap = {identifier: index for index, identifier in enumerate(identifiers)}
@@ -152,6 +144,7 @@ def _cohort(session: Session, fresh: dict) -> dict:
                                   + [sample["target"], 1.0] for sample in labels]).reshape(-1, 4),
              "thumbs": np.empty((0, 3)), "scores": np.empty((0, 3))}
     manifest = {**fresh["manifest"], "identity_ids": identifiers, "group_ids": batch["group_ids"],
+                "selection": selection,
                 "input_revisions": {str(identifier): fresh["manifest"]["input_revisions"][str(identifier)]
                                     for identifier in identifiers},
                 "labels": {"pairs": labels, "thumbs": [], "scores": []}}
@@ -201,10 +194,20 @@ def _evaluate(session: Session, models_dir: Path, update: PreferenceUpdate, chec
             _finish(session, update, {"decision": "keep_current", "reasons": incomplete})
             return
         batch = _cohort(session, dataset["partitions"]["fresh_test"])
+        selection = batch["manifest"]["selection"]
+        update.report = _json({**json.loads(update.report or "{}"), "cohort": selection})
+        if selection["missing_base_pairs"]:
+            _finish(session, update, {"decision": "keep_current", "reasons": ["fresh_test_missing_base"]})
+            return
         available = release.eligibility(batch)
         if not available["eligible"]:
             _finish(session, update, {"decision": "keep_current", "policy": release.POLICY, **available})
             return
+        # 构建数据集时可能发现新的近邻，消费前重新确认训练和测试的根组边界。
+        training = _validate_manifest(session, json.loads(update.training_manifest))
+        tested = _validate_manifest(session, batch["manifest"])
+        if training & tested or len(tested) != 2 * len(batch["pairs"]):
+            raise ValueError("训练与测试组重叠或测试组重复")
         update.test_input = _input_json(batch)
         manifest = batch["manifest"]
         manifest["batch_hash"] = protocol.digest(json.loads(update.test_input))
