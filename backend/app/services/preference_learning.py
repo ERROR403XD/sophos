@@ -8,6 +8,10 @@ import numpy as np
 from app.services import scoring_inputs
 
 LABEL_SCHEMA = "shared-preference-v3"
+BOUNDED_SCHEMA = "bounded-preference-v4"
+SHARED_SCHEMAS = (LABEL_SCHEMA, BOUNDED_SCHEMA)
+SHARED_ARRAYS = ("w", "b", "x_mean", "x_std", "projection", "base_scale", "like_threshold", "like_temperature")
+BOUNDED_ARRAYS = SHARED_ARRAYS + ("residual_limit", "pair_temperature")
 FEATURE_DIM = 514
 EMBEDDING_DIM = 512
 TASK_WEIGHTS = {"pairs": 1.0, "thumbs": 0.5, "scores": 0.1}
@@ -70,10 +74,19 @@ def transform_fit(features: np.ndarray, pca_dim: int | None = None) -> tuple[np.
 
 
 def objective(parameters: np.ndarray, residual_features: np.ndarray, base_prior: np.ndarray,
-              batch: dict, regularization: float, *, task_weights: dict | None = None) -> tuple[float, np.ndarray, dict]:
+              batch: dict, regularization: float, *, task_weights: dict | None = None,
+              residual_limit: float | None = None) -> tuple[float, np.ndarray, dict]:
     weights = TASK_WEIGHTS if task_weights is None else task_weights
     dimension = residual_features.shape[1]
-    utility = base_prior + residual_features @ parameters[:dimension]
+    correction = residual_features @ parameters[:dimension]
+    derivative = 1.0
+    if residual_limit is not None:
+        if not math.isfinite(residual_limit) or not 0 < residual_limit <= 2:
+            raise ValueError("invalid residual limit")
+        bounded = np.tanh(correction / residual_limit)
+        correction = residual_limit * bounded
+        derivative = 1 - bounded ** 2
+    utility = base_prior + correction
     threshold, log_temperature = parameters[-2:]
     temperature = math.exp(float(log_temperature))
     total_gradient = np.zeros_like(parameters)
@@ -112,7 +125,7 @@ def objective(parameters: np.ndarray, residual_features: np.ndarray, base_prior:
             loss = np.where(absolute <= delta, 0.5 * error ** 2 / delta, absolute - 0.5 * delta)
             coefficients = sample_weights * np.clip(error / delta, -1, 1) * predicted * (1 - predicted)
             np.add.at(utility_gradient, indices, coefficients)
-        task_gradient[:dimension] = residual_features.T @ utility_gradient
+        task_gradient[:dimension] = residual_features.T @ (utility_gradient * derivative)
         task_loss = float(sample_weights @ loss)
         task_weight = float(weights.get(name, 0.0))
         if not math.isfinite(task_weight) or task_weight < 0:
@@ -136,7 +149,7 @@ def objective(parameters: np.ndarray, residual_features: np.ndarray, base_prior:
 
 def fit(batch: dict, *, regularization: float = 1.0, pca_dim: int | None = None,
         base_scale: float = 4.0, steps: int = 600,
-        task_weights: dict | None = None) -> dict:
+        task_weights: dict | None = None, residual_limit: float | None = None) -> dict:
     batch = validate_batch(batch)
     if not math.isfinite(regularization) or regularization <= 0:
         raise ValueError("residual regularization must be finite and positive")
@@ -145,8 +158,12 @@ def fit(batch: dict, *, regularization: float = 1.0, pca_dim: int | None = None,
     residual_features, transform = transform_fit(batch["features"], pca_dim)
     base_prior = base_scale * (batch["features"][:, EMBEDDING_DIM] - 0.5)
     parameters = np.zeros(residual_features.shape[1] + 2, dtype=np.float64)
-    initial_loss, _, initial_details = objective(parameters, residual_features, base_prior,
-                                               batch, regularization, task_weights=task_weights)
+
+    def evaluate(current):
+        return objective(current, residual_features, base_prior, batch, regularization,
+                         task_weights=task_weights, residual_limit=residual_limit)
+
+    initial_loss, _, initial_details = evaluate(parameters)
     first_moment = np.zeros_like(parameters)
     second_moment = np.zeros_like(parameters)
     best_parameters = parameters.copy()
@@ -154,8 +171,7 @@ def fit(batch: dict, *, regularization: float = 1.0, pca_dim: int | None = None,
     stale_steps = 0
     iteration = 0
     for iteration in range(1, steps + 1):
-        _, gradient, _ = objective(parameters, residual_features, base_prior,
-                                  batch, regularization, task_weights=task_weights)
+        _, gradient, _ = evaluate(parameters)
         first_moment = 0.9 * first_moment + 0.1 * gradient
         second_moment = 0.999 * second_moment + 0.001 * gradient ** 2
         corrected_first = first_moment / (1 - 0.9 ** iteration)
@@ -163,8 +179,7 @@ def fit(batch: dict, *, regularization: float = 1.0, pca_dim: int | None = None,
         parameters -= 0.03 * corrected_first / (np.sqrt(corrected_second) + 1e-8)
         parameters[-2] = np.clip(parameters[-2], -8, 8)
         parameters[-1] = np.clip(parameters[-1], math.log(0.5), math.log(4.0))
-        loss, _, _ = objective(parameters, residual_features, base_prior,
-                               batch, regularization, task_weights=task_weights)
+        loss, _, _ = evaluate(parameters)
         if loss < best_loss:
             stale_steps = 0 if best_loss - loss > 1e-7 else stale_steps + 1
             best_loss = loss
@@ -174,13 +189,12 @@ def fit(batch: dict, *, regularization: float = 1.0, pca_dim: int | None = None,
         if stale_steps >= 40:
             break
     parameters = best_parameters
-    final_loss, _, final_details = objective(parameters, residual_features, base_prior,
-                                           batch, regularization, task_weights=task_weights)
+    final_loss, _, final_details = evaluate(parameters)
     projection = transform["projection"]
     residual_weights = projection @ parameters[:-2] if projection.shape[1] else parameters[:-2]
     weights = np.r_[residual_weights, base_scale, 0.0]
     bias = -float(transform["center"] @ residual_weights)
-    return {"w": weights, "b": bias, "x_mean": np.r_[transform["mean"], 0.5, 0.0],
+    model = {"w": weights, "b": bias, "x_mean": np.r_[transform["mean"], 0.5, 0.0],
             "x_std": np.r_[transform["std"], 1.0, 1.0], "projection": projection,
             "base_scale": base_scale, "like_threshold": float(parameters[-2]),
             "like_temperature": math.exp(float(parameters[-1])),
@@ -192,16 +206,23 @@ def fit(batch: dict, *, regularization: float = 1.0, pca_dim: int | None = None,
                          "initial_tasks": initial_details, "final_tasks": final_details,
                          "quality_semantics": "observation-reliability-not-direct-preference"}}
 
+    if residual_limit is not None:
+        model.update(label_schema=BOUNDED_SCHEMA, output="bounded_residual",
+                     residual_limit=residual_limit, pair_temperature=1.0)
+        model["training"]["residual_limit"] = residual_limit
+    return model
+
 
 def predict(model: dict, features: np.ndarray) -> np.ndarray:
     values = np.asarray(features, dtype=np.float64)
     if values.shape[-1:] != (FEATURE_DIM,):
         raise ValueError("invalid preference prediction features")
-    standardized = scoring_inputs.standardized_features(model, values)
-    result = standardized @ model["w"] + model["b"]
-    if not np.isfinite(result).all():
-        raise ValueError("non-finite preference prediction")
-    return result
+    return scoring_inputs.utility(model, values)
+
+
+def pair_probability(model: dict, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    margin = predict(model, left) - predict(model, right)
+    return sigmoid(margin / model.get("pair_temperature", 1.0))
 
 
 def like_probability(model: dict, features: np.ndarray) -> np.ndarray:
@@ -224,10 +245,35 @@ def validate_model(model: dict) -> None:
     if (model["w"][512] != model["base_scale"] or model["w"][513] != 0
             or model["x_mean"][512] != 0.5 or model["x_std"][512] != 1):
         raise ValueError("shared model must preserve its base prior and exclude direct quality preference")
+    if model.get("label_schema") == BOUNDED_SCHEMA:
+        if not 0 < model["residual_limit"] <= 2 or not 0.5 <= model["pair_temperature"] <= 4:
+            raise ValueError("invalid bounded preference parameters")
     projection = np.asarray(model["projection"])
     if (projection.ndim != 2 or projection.shape[0] != EMBEDDING_DIM
             or projection.shape[1] > EMBEDDING_DIM or not np.isfinite(projection).all()):
         raise ValueError("invalid shared model projection")
+
+
+def shared_parameters(archive, schema: str, output: str) -> dict:
+    """校验导入和本地加载的输出契约，避免有界残差按旧线性模型解释。"""
+    bounded = schema == BOUNDED_SCHEMA
+    if output != ("bounded_residual" if bounded else "linear"):
+        raise ValueError(f"unsupported model output contract: {output!r}")
+    if ("residual_limit" in archive or "pair_temperature" in archive) and not bounded:
+        raise ValueError("bounded parameters require the bounded schema")
+    if schema not in SHARED_SCHEMAS:
+        return {}
+    scalars = ["base_scale", "like_threshold", "like_temperature"]
+    if bounded:
+        scalars.extend(["residual_limit", "pair_temperature"])
+    try:
+        extra = {name: float(archive[name].item()) for name in scalars}
+        extra["projection"] = archive["projection"]
+        validate_model({"label_schema": schema, "w": archive["w"], "b": float(archive["b"].item()),
+                        "x_mean": archive["x_mean"], "x_std": archive["x_std"], **extra})
+    except (KeyError, TypeError) as exc:
+        raise ValueError("shared preference model is missing its parameter contract") from exc
+    return extra
 
 
 def subset(batch: dict, selected: set[int]) -> dict:

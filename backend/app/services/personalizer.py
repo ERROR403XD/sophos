@@ -425,22 +425,11 @@ def _load(models_dir: Path, version: str) -> dict:
             "feature schema mismatch: model has "
             f"{feature_schema!r}, expected {FEATURE_SCHEMA_ID!r}")
     from app.services import preference_learning
-    if label_schema not in (EXPECTED_LABEL_SCHEMA, preference_learning.LABEL_SCHEMA):
+    if label_schema not in (EXPECTED_LABEL_SCHEMA, *preference_learning.SHARED_SCHEMAS):
         raise ValueError(
             f"label schema mismatch: model has {label_schema!r}, expected "
             f"{EXPECTED_LABEL_SCHEMA!r}")
-    if output != "linear":
-        raise ValueError(f"unsupported model output contract: {output!r}")
-    shared_arrays = {}
-    if label_schema == preference_learning.LABEL_SCHEMA:
-        try:
-            shared_arrays = {name: float(z[name]) for name in (
-                "base_scale", "like_threshold", "like_temperature")}
-            shared_arrays["projection"] = z["projection"]
-            preference_learning.validate_model({"w": z["w"], "b": float(z["b"].item()),
-                "x_mean": z["x_mean"], "x_std": z["x_std"], **shared_arrays})
-        except (KeyError, TypeError) as exc:
-            raise ValueError("shared preference model is missing its parameter contract") from exc
+    shared_arrays = preference_learning.shared_parameters(z, label_schema, output)
     return {"w": z["w"], "b": float(z["b"].item()), "x_mean": z["x_mean"], "x_std": z["x_std"],
             **shared_arrays, "label_schema": label_schema,
             "output": output, "meta": meta,
@@ -692,20 +681,9 @@ def import_version(models_dir: Path, payload: bytes) -> dict:
     if meta.get("feature_schema") != FEATURE_SCHEMA_ID:
         raise ValueError("model archive feature schema is incompatible")
     from app.services import preference_learning
-    if meta.get("label_schema") not in (EXPECTED_LABEL_SCHEMA, preference_learning.LABEL_SCHEMA):
+    if meta.get("label_schema") not in (EXPECTED_LABEL_SCHEMA, *preference_learning.SHARED_SCHEMAS):
         raise ValueError("model archive label schema is incompatible")
-    if meta.get("output") != "linear":
-        raise ValueError("model archive output contract is incompatible")
-    shared_arrays = {}
-    if meta.get("label_schema") == preference_learning.LABEL_SCHEMA:
-        try:
-            shared_arrays = {name: float(z[name]) for name in (
-                "base_scale", "like_threshold", "like_temperature")}
-            shared_arrays["projection"] = z["projection"]
-            preference_learning.validate_model({"w": w, "b": b, "x_mean": x_mean,
-                                                 "x_std": x_std, **shared_arrays})
-        except (KeyError, TypeError) as exc:
-            raise ValueError("shared preference archive is missing its parameter contract") from exc
+    shared_arrays = preference_learning.shared_parameters(z, meta.get("label_schema"), meta.get("output"))
     if not shared_arrays and abs(b) > float(np.finfo(np.float32).max):
         raise ValueError("model bias exceeds float32 range")
     if _VERSION_RE.fullmatch(str(meta.get("version") or "")) is None:

@@ -28,13 +28,14 @@ from freeze_preference_snapshot import file_hash
 
 def write_candidate(directory: Path, model: dict, manifest: dict) -> dict:
     directory.mkdir(parents=True, exist_ok=False)
-    arrays = {name: model[name] for name in ("w", "b", "x_mean", "x_std", "projection",
-                                            "base_scale", "like_threshold", "like_temperature")}
+    fields = (preference_learning.BOUNDED_ARRAYS if "residual_limit" in model
+              else preference_learning.SHARED_ARRAYS)
+    arrays = {name: model[name] for name in fields}
     path = directory / "v1.npz"
     with path.open("xb") as stream:
         np.savez(stream, **arrays, training_manifest=json.dumps(manifest, sort_keys=True))
     metadata = {"version": "v1", "feature_schema": personalizer.FEATURE_SCHEMA_ID,
-                "label_schema": preference_learning.LABEL_SCHEMA, "output": "linear",
+                "label_schema": model["label_schema"], "output": model["output"],
                 "model_family": "regularized-base-residual", "training": model["training"],
                 "candidate_is_release_eligible": False}
     with (directory / "v1.meta.json").open("x", encoding="utf-8") as stream:
@@ -91,6 +92,48 @@ def regression_report(baseline: dict, predictions: dict[str, dict[int, float]]) 
     return result
 
 
+def historical_comparison(baseline, training_ids, predictions, temperature):
+    """所有模型共用同一批历史胜负对，另核对排除任一训练关联组后的子集。"""
+    groups = {int(key): value["group"] for key, value in baseline["splits"]["group_assignments"].items()}
+    trained = {groups[i] for i in training_ids}
+    active_ids = baseline["training_manifest"].get("identity_ids")
+    active = {groups[i] for i in active_ids} if active_ids else set()
+    rows = []
+    for pair in baseline["predictions"]:
+        left, right = pair["left"], pair["right"]
+        roots = {groups[left], groups[right]}
+        if not roots.isdisjoint(trained):
+            raise ValueError("historical regression overlaps candidate training")
+        sign = 1 if pair["winner"] == left else -1
+        margins = {"base": pair["base_margin"], "active": pair["personal_margin"]}
+        margins.update({name: values[left] - values[right] for name, values in predictions.items()})
+        if any(value is None or not np.isfinite(value) for value in margins.values()):
+            raise ValueError("incomplete historical comparison")
+        rows.append((pair["stratum"], roots.isdisjoint(active),
+                     {name: sign * value for name, value in margins.items()}))
+
+    def summarize(subset):
+        if not subset:
+            return {"pairs": 0}
+        result = {"pairs": len(subset)}
+        for name in subset[0][2]:
+            differences = np.array([row[2][name] for row in subset])
+            result[name] = {"correct": int((differences > 0).sum()),
+                            "ties": int((differences == 0).sum())}
+            if name == "bounded":
+                for label, scale in (("raw", 1.0), ("calibrated", temperature)):
+                    result[name][label] = {
+                        "log_loss": float(np.logaddexp(0, -differences / scale).mean()),
+                        "brier": float(np.square(preference_learning.sigmoid(-differences / scale)).mean())}
+        return result
+
+    cohorts = {"all": rows}
+    if active_ids:
+        cohorts["disjoint_from_both"] = [row for row in rows if row[1]]
+    return {key: {name: summarize([row for row in cohort if name == "overall" or row[0] == name])
+                  for name in ("overall", "near", "far")} for key, cohort in cohorts.items()}
+
+
 def experiment(snapshot: Path, output: Path) -> dict:
     output.mkdir(parents=True, mode=0o700, exist_ok=False)
     evaluate(snapshot, output / "baseline.json")
@@ -122,7 +165,8 @@ def experiment(snapshot: Path, output: Path) -> dict:
         print(json.dumps({"stage": "training", "counts": {name: len(training[name])
               for name in preference_learning.TASK_WEIGHTS}}), flush=True)
         started = time.perf_counter()
-        selected = preference_training.select_and_fit(training)
+        selected = preference_training.select_and_fit(training, legacy=True)
+        bounded = preference_training.select_and_fit(training)
         training_seconds = time.perf_counter() - started
         manifest = {"schema": "training-objects-v1", "dataset_id": corpus["dataset_id"],
                     "identity_ids": training["identity_ids"],
@@ -131,6 +175,10 @@ def experiment(snapshot: Path, output: Path) -> dict:
                     "pair_ids": sorted(label["pair_id"] for label in training["manifest"]["labels"]["pairs"]),
                     "partition_manifest": training["manifest"], "selection": selected["selection"]}
         candidate = write_candidate(output / "models" / "personalizer", selected["model"], manifest)
+        frozen = write_candidate(output / "bounded" / "personalizer", bounded["model"],
+                                 {**manifest, "selection": bounded["selection"]})
+        print(json.dumps({"stage": "bounded_frozen", "model_hash": frozen["model_hash"],
+                          "configuration": bounded["selection"]["selected_configuration"]}), flush=True)
         print(json.dumps({"stage": "candidate_frozen", "model_hash": candidate["model_hash"],
                           "configuration": selected["selection"]["selected_configuration"]}), flush=True)
         started = time.perf_counter()
@@ -152,6 +200,11 @@ def experiment(snapshot: Path, output: Path) -> dict:
                                               for identifier in identifiers},
         "fixed_similarity_prototype": dict(zip(identifiers, prototype_prediction(training, features))),
     }
+    bounded_predictions = dict(zip(identifiers, preference_learning.predict(frozen, features)))
+    comparison = historical_comparison(baseline, training["identity_ids"], {
+        "shared": predictions["shared_residual"], "bounded": bounded_predictions,
+    }, frozen["pair_temperature"])
+    predictions["bounded"] = bounded_predictions
     catboost = {"status": "not_run", "reason": "catboost dependency unavailable"}
     if importlib.util.find_spec("catboost") is not None:
         from catboost import CatBoostRanker, Pool
@@ -170,6 +223,8 @@ def experiment(snapshot: Path, output: Path) -> dict:
         ranker.save_model(str(output / "pairlogit.cbm"))
         predictions["fixed_catboost_pairlogit"] = dict(zip(identifiers, ranker.predict(features[:, :513])))
     report = {"protocol": "shared-preference-experiment-v1", "candidate_model_hash": candidate["model_hash"],
+              "bounded_model_hash": frozen["model_hash"], "bounded_selection": bounded["selection"],
+              "historical_comparison": comparison,
               "baseline_report_hash": baseline["report_hash"], "dataset_revision": corpus["revision"],
               "training_manifest_hash": training["manifest"]["hash"], "selection": selected["selection"],
               "task_diagnostics": selected["model"]["training"],
@@ -188,7 +243,8 @@ def experiment(snapshot: Path, output: Path) -> dict:
         stream.write(serialized_report + "\n")
     if report["snapshot_sha256"] != baseline["snapshot"]["database_sha256"] or not pointer_preserved:
         raise ValueError("experiment altered protected state")
-    return {"selection": selected["selection"]["selected_configuration"], "seconds": report["seconds"],
+    return {"bounded_comparison": comparison,
+            "selection": selected["selection"]["selected_configuration"], "seconds": report["seconds"],
             "regression": {name: {key: value[key] for key in ("pairs", "correct", "accuracy")}
                            for name, value in report["historical_regression_not_fresh"].items()},
             "release_decision": report["release_decision"], "catboost": catboost}

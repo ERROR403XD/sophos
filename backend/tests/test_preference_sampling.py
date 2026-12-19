@@ -89,6 +89,23 @@ def test_exposure_rotation_counts_pending_skip_and_undo(db):
     assert feedback.create(db).left_group_id in seen
 
 
+def test_late_neighbor_requeues_at_actual_exposure_count(db, monkeypatch):
+    partitions.initialize(db)
+    db.commit()
+    monkeypatch.setattr(partitions, "_role", lambda *_: "training")
+    monkeypatch.setattr(feedback.random.SystemRandom, "shuffle", lambda self, values: values.sort())
+    first = new_groups(db, "training", 0, 1)[0]
+    assert feedback.create(db).left_identity_id == first.id
+    db.commit()
+    # 负的视频键先出队，归组后才得知它属于已展示的训练组。
+    neighbor = identity(db, 0)
+    unseen = new_groups(db, "training", 1, 2)
+    pair = feedback.create(db, mode="pair")
+    assert {pair.left_identity_id, pair.right_identity_id} == {item.id for item in unseen}
+    db.commit()
+    assert feedback.create(db).left_identity_id == neighbor.id
+
+
 def test_automatic_sampling_excludes_consumed_alias_and_regression(db):
     partitions.initialize(db)
     db.commit()

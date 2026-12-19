@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db.migrations import run_migrations
 from app.db.models import Base, Job, PreferenceTestUse, PreferenceUpdate
-from app.services import pipeline, preference_updates, scoring_inputs
+from app.services import personalizer, pipeline, preference_updates, scoring_inputs
 from freeze_preference_snapshot import file_hash
 from validate_incremental_snapshot import table_hash
 
@@ -65,7 +65,7 @@ def validate(snapshot: Path, output: Path) -> dict:
         report = {"update": preference_updates.detail(session, update), "seconds": elapsed,
                   "request_retry_is_idempotent": repeated.id == update.id,
                   "candidate_sha256": update.candidate_hash,
-                  "candidate_schema": "shared-preference-v3",
+                  "candidate_schema": personalizer._load(output / "models", update.candidate_version)["label_schema"],
                   "training_labels": json.loads(update.training_manifest)["labels"],
                   "fresh_groups_consumed": session.query(PreferenceTestUse).count(),
                   "active_pointer_before": pointer,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import random
 import uuid
@@ -89,13 +90,21 @@ def _candidates(session: Session, bucket, unseen, generation, counts):
     rng = random.SystemRandom()
     keys = list(bucket)
     rng.shuffle(keys)
-    keys.sort(key=lambda key: counts[key])
-    for key in keys:
+    queue = [(counts[key], order, key) for order, key in enumerate(keys)]
+    heapq.heapify(queue)
+    while queue:
+        priority, order, key = heapq.heappop(queue)
         videos = bucket[key]
         rng.shuffle(videos)
         candidate = _sample_group(session, videos, unseen, generation)
-        if candidate is not None:
-            yield candidate
+        if candidate is None:
+            continue
+        # 未绑定视频可能归入已经曝光过的组。按真实次数排回原随机顺序。
+        actual = counts[candidate[1].id]
+        if actual > priority:
+            heapq.heappush(queue, (actual, order, key))
+            continue
+        yield candidate
 
 
 def _pick_pair(session: Session, available, source, fresh):

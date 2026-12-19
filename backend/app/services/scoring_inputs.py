@@ -98,18 +98,28 @@ def standardized_features(model: dict, values: np.ndarray) -> np.ndarray:
         raise ValueError("invalid personal normalization") from exc
 
 
+def utility(model: dict, values: np.ndarray) -> np.ndarray:
+    """批量和逐个推理共用同一效用函数。旧模型保留线性输出。"""
+    normalized = standardized_features(model, values)
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            if "residual_limit" in model:
+                limit = model["residual_limit"]
+                correction = normalized[..., :512] @ model["w"][:512] + model["b"]
+                result = normalized[..., 512] * model["base_scale"] + limit * np.tanh(correction / limit)
+            else:
+                result = normalized @ model["w"] + model["b"]
+    except FloatingPointError as exc:
+        raise ValueError("invalid personal prediction arithmetic") from exc
+    if not np.isfinite(result).all():
+        raise ValueError("non-finite personal utility")
+    return result
+
+
 def predict(model: dict, values: np.ndarray) -> float:
     if values.ndim != 1:
         raise ValueError("expected one feature vector")
-    normalized = standardized_features(model, values)
-    try:
-        with np.errstate(over="raise", invalid="raise"):
-            result = float(model["w"] @ normalized + model["b"])
-    except FloatingPointError as exc:
-        raise ValueError("invalid personal prediction arithmetic") from exc
-    if not math.isfinite(result):
-        raise ValueError("non-finite personal utility")
-    return result
+    return float(utility(model, values))
 
 
 def current_score(identity, score, quality, version, run_id) -> bool:

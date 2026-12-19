@@ -16,7 +16,6 @@ from app.services import (jobs, model_files, personalizer, preference_dataset, p
                           preference_release as release, preference_training, scoring_inputs)
 
 TERMINAL = {"ready", "keep_current", "failed", "published"}
-ARRAYS = ("w", "b", "x_mean", "x_std", "projection", "base_scale", "like_threshold", "like_temperature")
 
 
 def _json(value) -> str:
@@ -124,7 +123,7 @@ def _baseline(session: Session, models_dir: Path, update: PreferenceUpdate) -> d
 def _candidate(models_dir: Path, update: PreferenceUpdate) -> dict:
     model = personalizer._load(models_dir, update.candidate_version)
     if (model["model_hash"] != update.candidate_hash
-            or model["label_schema"] != preference_learning.LABEL_SCHEMA
+            or model["label_schema"] not in preference_learning.SHARED_SCHEMAS
             or model["training_manifest"] != json.loads(update.training_manifest)):
         raise ValueError("冻结候选的模型或训练清单已改变")
     return model
@@ -293,10 +292,10 @@ def run(session: Session, models_dir: Path, update_id: int, *, checkpoint=lambda
             partitions._lock(session)
             _baseline(session, models_dir, update)
             _validate_manifest(session, manifest)
-            meta = model_files.write_version(models_dir, {**{name: model[name] for name in ARRAYS},
+            meta = model_files.write_version(models_dir, {**{name: model[name] for name in preference_learning.BOUNDED_ARRAYS},
                 "training_manifest": _json(manifest)}, {"feature_dim": preference_learning.FEATURE_DIM,
-                "feature_schema": personalizer.FEATURE_SCHEMA_ID, "label_schema": preference_learning.LABEL_SCHEMA,
-                "output": "linear", "created_at": utcnow(), "training": model["training"],
+                "feature_schema": personalizer.FEATURE_SCHEMA_ID, "label_schema": model["label_schema"],
+                "output": model["output"], "created_at": utcnow(), "training": model["training"],
                 "selection": fitted["selection"], "update_id": update.id})
             update.candidate_version = meta["version"]
             update.candidate_hash = personalizer._load(models_dir, meta["version"])["model_hash"]

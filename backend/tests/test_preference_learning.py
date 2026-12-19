@@ -130,11 +130,11 @@ def test_missing_labels_and_nonfinite_features_are_not_negative_examples():
 def write_model(directory, model):
     target = directory / "personalizer"
     target.mkdir(parents=True, exist_ok=True)
-    np.savez(target / "v1.npz", **{name: model[name] for name in (
-        "w", "b", "x_mean", "x_std", "base_scale", "like_threshold", "like_temperature", "projection")})
+    arrays = learning.BOUNDED_ARRAYS if "residual_limit" in model else learning.SHARED_ARRAYS
+    np.savez(target / "v1.npz", **{name: model[name] for name in arrays})
     (target / "v1.meta.json").write_text(json.dumps({"version": "v1",
-        "feature_schema": personalizer.FEATURE_SCHEMA_ID, "label_schema": learning.LABEL_SCHEMA,
-        "output": "linear"}))
+        "feature_schema": personalizer.FEATURE_SCHEMA_ID, "label_schema": model["label_schema"],
+        "output": model["output"]}))
 
 
 def test_shared_model_load_and_import_export_keep_ranking_and_like_calibration(tmp_path):
@@ -206,3 +206,129 @@ def test_experiment_report_serializes_numpy_prediction_ties(monkeypatch):
     report = regression_report(baseline, {"candidate": {1: np.float64(0), 2: np.float64(0)}})
     assert report["candidate"]["prediction_ties"] == 1
     assert json.loads(json.dumps(report, allow_nan=False)) == report
+
+
+def test_bounded_gradient_includes_saturation_for_all_feedback():
+    data = learning.validate_batch(batch())
+    features, _ = learning.transform_fit(data["features"], 4)
+    params = np.array([0.04, -0.03, 0.01, 0.02, 0.1, 0.05])
+
+    def objective(values):
+        return learning.objective(values, features, 4 * (data["features"][:, 512] - 0.5),
+                                  data, 0.3, residual_limit=0.6)
+
+    gradient = objective(params)[1]
+    differences = [(objective(params + delta)[0] - objective(params - delta)[0]) / 2e-6
+                   for delta in np.eye(len(params)) * 1e-6]
+    np.testing.assert_allclose(gradient, differences, rtol=1e-5, atol=1e-7)
+
+
+def test_bounded_prediction_keeps_prior_and_roundtrips_calibrated_probabilities(tmp_path):
+    data = batch()
+    model = learning.fit(data, steps=40, residual_limit=0.5)
+    model["pair_temperature"] = 2.3
+    write_model(tmp_path, model)
+    payload, _ = personalizer.export_version(tmp_path, "v1")
+    version = personalizer.import_version(tmp_path, payload)["version"]
+    loaded = personalizer._load(tmp_path, version)
+    values = data["features"].copy()
+    values[:, :512] = np.sign(model["w"][:512]) * 1e6
+    utilities = learning.predict(loaded, values)
+    prior = 4 * (values[:, 512] - 0.5)
+    assert np.all(np.abs(utilities - prior) <= 0.5 + 1e-12)
+    np.testing.assert_allclose(np.diff(utilities), np.diff(prior))
+    np.testing.assert_allclose(utilities, [scoring_inputs.predict(loaded, row) for row in values])
+    left, right = data["features"][:2]
+    probability = learning.pair_probability(loaded, left, right)
+    assert probability == pytest.approx(learning.pair_probability(model, left, right))
+    assert probability + learning.pair_probability(loaded, right, left) == pytest.approx(1)
+    assert loaded["pair_temperature"] == 2.3
+
+
+@pytest.mark.parametrize("key,value", [("pair_temperature", 0), ("pair_temperature", np.inf),
+                                       ("residual_limit", np.nan), ("residual_limit", -1),
+                                       ("output", "linear"), ("label_schema", learning.LABEL_SCHEMA)])
+def test_bounded_archive_rejects_invalid_or_downgraded_contract(tmp_path, key, value):
+    model = learning.fit(batch(), steps=4, residual_limit=0.5)
+    model[key] = value
+    write_model(tmp_path, model)
+    with pytest.raises(ValueError):
+        personalizer._load(tmp_path, "v1")
+    payload, _ = personalizer.export_version(tmp_path, "v1")
+    with pytest.raises(ValueError):
+        personalizer.import_version(tmp_path, payload)
+
+
+def test_component_folds_cover_all_pairs_once_and_hold_out_linked_groups():
+    data = batch()
+    data["pairs"] = np.array([[0, 1, 1, 1], [2, 3, 0, 1], [3, 4, 1, 1], [6, 7, 1, 1], [8, 9, 1, 1]])
+    data["group_ids"][2] = data["group_ids"][1]
+    folds = preference_training.folds(data)
+    assert sum(len(fold["validation"]["pairs"]) for fold in folds) == 5
+    for fold in folds:
+        held = set(fold["validation"]["identity_ids"])
+        assert not held & set(fold["training"]["identity_ids"])
+        assert not held & set(range(5)) or held >= set(range(5))
+        assert set(fold["training"]["group_ids"]).isdisjoint(fold["validation"]["group_ids"])
+
+
+def test_training_manifest_rejects_mixed_and_duplicate_identities():
+    data = batch()
+    data["manifest"] = {"role": "training", "group_ids": [0] * 12}
+    with pytest.raises(ValueError, match="manifest"):
+        preference_training.select_and_fit(data, steps=2)
+    del data["manifest"]
+    data["identity_ids"][1] = data["identity_ids"][0]
+    with pytest.raises(ValueError, match="unique"):
+        preference_training.select_and_fit(data, steps=2)
+
+
+def test_training_only_temperature_fit_is_deterministic_and_order_preserving():
+    generator = np.random.default_rng(13)
+    features = generator.normal(0, 0.1, (48, 514))
+    features[:, 512] = np.tile([0.65, 0.35], 24)
+    data = {"features": features, "group_ids": list(range(48)), "identity_ids": list(range(48)),
+            "pairs": [[2*i, 2*i+1, int(i % 5 != 0), 1] for i in range(24)]}
+    options = [{"regularization": 10, "residual_limit": 0.5}, {"regularization": 50, "residual_limit": 1}]
+    first = preference_training.select_and_fit(data, configurations=options, steps=12)
+    second = preference_training.select_and_fit(data, configurations=options, steps=12)
+    assert first["selection"] == second["selection"]
+    report = first["selection"]["calibration"]
+    assert report["pairs"] == 24
+    assert 0.5 <= report["temperature"] <= 4
+    assert report["after"]["log_loss"] <= report["before"]["log_loss"] + 1e-12
+    assert not first["selection"]["fresh_test_used_for_selection"]
+    data["group_ids"] = [1] * 48
+    fallback = preference_training.select_and_fit(data, configurations=options, steps=12)
+    assert fallback["selection"]["status"].startswith("insufficient")
+    assert fallback["model"]["pair_temperature"] == 1
+
+
+def test_ties_never_reward_either_side_in_validation():
+    data = batch()
+    model = learning.fit(data, steps=3, residual_limit=0.5)
+    data["features"][:] = data["features"][0]
+    report = preference_training.metrics(model, data)["tasks"]["pairs"]
+    assert report["correct"] == 0
+    assert report["prediction_ties"] == report["decisive_count"] == 2
+
+
+def test_historical_comparison_filters_active_neighbors_and_rejects_training_overlap(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    from experiment_shared_preference import historical_comparison
+
+    baseline = {"training_manifest": {"identity_ids": [5]},
+                "splits": {"group_assignments": {str(i): {"group": group}
+                            for i, group in enumerate([1, 2, 3, 4, 1, 6], start=1)}},
+                "predictions": [{"left": 1, "right": 2, "winner": 1, "stratum": "near",
+                                 "base_margin": -1, "personal_margin": 2},
+                                {"left": 3, "right": 4, "winner": 4, "stratum": "far",
+                                 "base_margin": -20, "personal_margin": 1}]}
+    predicted = {"bounded": {1: 1, 2: 0, 3: 0, 4: 0}}
+    report = historical_comparison(baseline, [6], predicted, 2)
+    assert report["all"]["overall"]["pairs"] == 2
+    clean = report["disjoint_from_both"]["overall"]
+    assert clean["pairs"] == 1 and clean["base"]["correct"] == 1
+    assert clean["bounded"]["ties"] == 1 and clean["bounded"]["correct"] == 0
+    with pytest.raises(ValueError, match="overlaps"):
+        historical_comparison(baseline, [5], predicted, 2)

@@ -213,7 +213,7 @@ def evaluate(snapshot, baseline_path, inputs, feature_directory, output):
                 raise ValueError("training objects differ from the frozen T3 training protocol")
             validation = batch(connection, baseline, objects, "validation", matrices[key])
             tick = time.perf_counter()
-            fitted = preference_training.select_and_fit(training)
+            fitted = preference_training.select_and_fit(training, legacy=True)
             models[key] = fitted["model"]
             if key == "identification:control":
                 for field, values in reference_model.items():

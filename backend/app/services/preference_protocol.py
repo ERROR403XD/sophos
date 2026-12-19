@@ -9,6 +9,8 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
+from app.services import scoring_inputs
+
 PROTOCOL = "preference-offline-v1"
 SEED = 20261023
 
@@ -27,9 +29,10 @@ class Groups:
         self.parents = {member: member for member in members}
 
     def root(self, member):
-        if self.parents[member] != member:
-            self.parents[member] = self.root(self.parents[member])
-        return self.parents[member]
+        while self.parents[member] != member:
+            self.parents[member] = self.parents[self.parents[member]]
+            member = self.parents[member]
+        return member
 
     def join(self, left, right):
         left_root, right_root = self.root(left), self.root(right)
@@ -231,9 +234,7 @@ def audit_snapshot(connection: sqlite3.Connection, model: dict, *,
     for identity_id, record in objects.items():
         feature = record["feature"]
         if feature is not None:
-            normalized = np.clip((feature - model["x_mean"]) /
-                                 np.maximum(model["x_std"], 1e-6), -10, 10)
-            value = float(model["w"] @ normalized + model["b"])
+            value = scoring_inputs.predict(model, feature)
             if math.isfinite(value):
                 raw[identity_id] = value
     predictions = []
