@@ -267,23 +267,34 @@ def test_pair_request_retry_and_undo_do_not_duplicate_feedback(client, db):
     assert db.query(PairComparison).count() == 1
 
 
-def test_personal_score_sort_orders_across_pages(client, db):
-    db.add(KVSetting(key="active_pers_model", value='"v1"'))
-    db.add(KVSetting(key="active_score_run_id", value='7'))
-    for index, score in enumerate([20., 80., 40.]):
+def test_personal_score_sort_orders_across_pages(client, db, tmp_path):
+    for index, direction in enumerate([1., 3., 2.]):
         video = Video(path=f"/review/{index}.mp4", filename=f"{index}.mp4", dir_path="/review",
                       status="done", container="mp4")
         db.add(video)
         db.flush()
-        db.add(VideoScore(video_id=video.id, personalized_final=score, final_score=100-score,
-                          score_model_version="pers:v1:run:7"))
+        face = Face(video_id=video.id, quality_score=0.8)
+        db.add(face)
+        db.flush()
+        vector = np.zeros(512, dtype=np.float32)
+        vector[0] = direction
+        identity = FaceIdentity(video_id=video.id, rep_face_id=face.id, n_samples=1,
+                                mean_embedding=vector.tobytes())
+        db.add(identity)
+        db.flush()
+        face.identity_id = identity.id
+        db.add(FaceScore(identity_id=identity.id, base_score=100 - direction))
+    db.commit()
+    personalizer.activate(db, model(tmp_path), "v1")
+    for row in db.query(VideoScore):
+        row.final_score = 100 - row.personalized_final
     db.commit()
     actual = []
     for page in range(1, 4):
         response = client.get("/api/videos", params={"sort": "personalized_final", "order": "asc",
                                                     "page": page, "page_size": 1})
         actual.append(response.json()["items"][0]["personalized_final"])
-    assert actual == [20., 40., 80.]
+    assert actual == [0.01, 50., 99.99]
 
 
 @pytest.mark.parametrize("invalid", ["legacy_evaluation", "zero_count", "nonfinite", "unverified"])

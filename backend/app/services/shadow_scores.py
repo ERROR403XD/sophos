@@ -122,10 +122,9 @@ def _score_observation(scorer: BaseScorer, observation: ShadowObservation) -> tu
     bbox = (asset_bbox[0] * scale_x, asset_bbox[1] * scale_y,
             asset_bbox[2] * scale_x, asset_bbox[3] * scale_y)
     raw = scorer.score_raw(image, bbox)
-    score = float(min(100.0, max(0.0, (raw - 1.0) / 4.0 * 100.0)))
-    if not math.isfinite(raw) or not math.isfinite(score):
+    if not math.isfinite(raw):
         raise ValueError(f"non-finite score for observation {observation.id}")
-    return raw, score
+    return raw, (min(5.0, max(1.0, raw)) - 1.0) / 4.0 * 100.0
 
 
 def execute_run(session: Session, run: ShadowScoreRun, scorer: BaseScorer,
@@ -159,6 +158,9 @@ def execute_run(session: Session, run: ShadowScoreRun, scorer: BaseScorer,
         observation_scores = session.execute(select(ShadowObservationScore).where(
             ShadowObservationScore.run_id == run.id).order_by(
                 ShadowObservationScore.observation_id)).scalars().all()
+        if any(not math.isfinite(row.raw_score) or not 0 <= row.score <= 100
+               for row in observation_scores):
+            raise ValueError("invalid cached observation score")
         score_by_observation = {row.observation_id: row for row in observation_scores}
         if set(score_by_observation) != {observation.id for observation in observations}:
             raise ValueError("observation score coverage mismatch")
@@ -181,6 +183,8 @@ def execute_run(session: Session, run: ShadowScoreRun, scorer: BaseScorer,
             raw_values = [row.raw_score for row in rows]
             raw = float(np.median(raw_values))
             score = float(np.median(values))
+            if not math.isfinite(raw) or not math.isfinite(score):
+                raise ValueError("non-finite shadow median")
             detail = [{"observation_id": row.observation_id,
                        "raw_score": row.raw_score,
                        "score": row.score}

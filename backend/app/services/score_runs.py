@@ -22,11 +22,10 @@ from app.db.models import (
     VideoScore,
     VideoScoreRun,
 )
-from app.services import personalizer, scoring_inputs
-from app.services.aggregator import QUALITY_FLOOR
+from app.services import aggregator, personalizer, scoring_inputs
 
 ACTIVE_RUN_KEY = "active_score_run_id"
-AGGREGATION_VERSION = "complete-personal-independent-topk-v3"
+AGGREGATION_VERSION = "complete-personal-independent-topk-v4"
 RANKING_VERSION = "average-rank-percentile-v2"
 LEGACY_AGGREGATION_VERSION = "legacy-direct-fields-v1"
 LEGACY_RANKING_VERSION = "legacy-published-values-v1"
@@ -52,11 +51,13 @@ def active_run_id(session: Session) -> int | None:
 
 def _input_revision(session: Session) -> str:
     # 指纹覆盖实际输入值，不能用 count/max 代替内容版本。
-    digest = hashlib.sha256(_json({"topk": settings.topk, "quality_floor": QUALITY_FLOOR}).encode())
+    policy = {"topk": settings.topk, "quality_floor": aggregator.QUALITY_FLOOR}
+    digest = hashlib.sha256(_json(policy).encode())
     rows = session.execute(select(
         FaceIdentity.id, FaceIdentity.video_id, FaceIdentity.n_samples,
         FaceIdentity.rep_face_id, FaceIdentity.mean_embedding,
-        FaceScore.base_score, FaceScore.base_model_version, Face.quality_score)
+        FaceScore.base_score, FaceScore.base_model_version, Face.quality_score,
+        Face.identity_id, Face.video_id)
         .outerjoin(FaceScore, FaceScore.identity_id == FaceIdentity.id)
         .outerjoin(Face, Face.id == FaceIdentity.rep_face_id)
         .order_by(FaceIdentity.id)).yield_per(CHUNK_SIZE)
@@ -64,7 +65,7 @@ def _input_revision(session: Session) -> str:
         values = list(row)
         values[4] = hashlib.sha256(values[4]).hexdigest() if values[4] is not None else None
         digest.update((_json(values) + "\n").encode())
-    return "v2:" + digest.hexdigest()
+    return "v3:" + digest.hexdigest()
 
 
 def _model_contract(version: str, model: dict) -> dict:
@@ -190,47 +191,15 @@ def _build_video_results(session: Session, run: ScoreRun) -> None:
     video_ids = session.execute(
         select(FaceIdentity.video_id).distinct()
         .order_by(FaceIdentity.video_id)).scalars().all()
-    topk = max(1, settings.topk)
-    for video_id in video_ids:
-        rows = session.execute(
-            select(FaceIdentity, FaceScore, Face.quality_score)
-            .join(FaceScore, FaceScore.identity_id == FaceIdentity.id)
-            .outerjoin(Face, Face.id == FaceIdentity.rep_face_id)
-            .where(FaceIdentity.video_id == video_id)).all()
-        eligible = [
-            (identity, score, quality or 0.0)
-            for identity, score, quality in rows
-            if score.base_score is not None
-            and (identity.n_samples >= 2 or (quality or 0.0) >= QUALITY_FLOOR)]
-        base_rows = sorted(
-            eligible, key=lambda row: row[1].base_score or 0.0, reverse=True)
-        personal_rows = sorted(
-            (row for row in eligible if score_map.get(row[0].id) is not None),
-            key=lambda row: score_map[row[0].id], reverse=True)
-        base_picked = base_rows[:topk]
-        personal_picked = personal_rows[:topk]
-        base_values = [score.base_score for _, score, _ in base_picked]
-        personal_values = [score_map[identity.id] for identity, _, _ in personal_picked]
-        base_final = (round(sum(base_values) / len(base_values), 2)
-                      if base_values else None)
-        personalized_final = (round(sum(personal_values) / len(personal_values), 2)
-                              if personal_values else None)
-        personal_complete = len(personal_rows) == len(base_rows)
-        personal_usable = personalized_final is not None and personal_complete
-        final = personalized_final if personal_usable else None
-        if not personal_usable:
-            personalized_final = None
-        detail_rows = personal_picked if personal_usable else base_picked
-        detail = [
-            {"identity_id": identity.id, "base_score": score.base_score,
-             "personalized_score": score_map.get(identity.id),
-             "n_samples": identity.n_samples}
-            for identity, score, _ in detail_rows]
-        session.add(VideoScoreRun(
-            run_id=run.id, video_id=video_id, final_score=final,
-            base_final=base_final, personalized_final=personalized_final,
-            eligible_count=len(base_rows), scored_count=len(personal_rows),
-            detail=_json(detail)))
+    for start in range(0, len(video_ids), CHUNK_SIZE):
+        grouped = aggregator.eligible_by_video(session, video_ids[start:start + CHUNK_SIZE])
+        for video_id, rows in grouped.items():
+            summary = aggregator.summarize(rows, score_map)
+            session.add(VideoScoreRun(
+                run_id=run.id, video_id=video_id, final_score=summary["personalized"],
+                base_final=summary["base"], personalized_final=summary["personalized"],
+                eligible_count=summary["eligible"], scored_count=summary["scored"],
+                detail=_json(summary["detail"])))
     session.commit()
 
 
@@ -249,6 +218,12 @@ def _validate_video_run(session: Session, run: ScoreRun) -> None:
         values = [value for value in row[1:4] if value is not None]
         if any(not math.isfinite(value) for value in values):
             raise ValueError("non-finite video score")
+        if (row.final_score != row.personalized_final
+                or (row.base_final is not None and not scoring_inputs.valid_score(row.base_final))
+                or (row.personalized_final is not None and
+                    (row.scored_count != row.eligible_count or not scoring_inputs.valid_score(
+                        row.personalized_final, personal=True)))):
+            raise ValueError("invalid video score")
         if row[4] > row[5]:
             raise ValueError("video scored count exceeds eligible count")
     expected = set(session.execute(
@@ -396,6 +371,8 @@ def materialize_run(session: Session, run_id: int,
         select(FaceIdentity.video_id).distinct()).scalars())
     if {row.video_id for row in video_rows} != authoritative_video_ids:
         raise ValueError("score run video set does not match current identities")
+    _validate_identity_run(session, run)
+    _validate_video_run(session, run)
     previous_rows = session.execute(
         select(ScoreRun).where(ScoreRun.status == "active")).scalars().all()
     for previous in previous_rows:
@@ -426,7 +403,6 @@ def materialize_run(session: Session, run_id: int,
         if current is None:
             current = VideoScore(video_id=video.video_id)
             session.add(current)
-        detail = json.loads(video.detail or "[]")
         current.final_score = video.final_score
         current.base_final = video.base_final
         current.personalized_final = video.personalized_final

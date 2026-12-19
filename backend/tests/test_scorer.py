@@ -85,3 +85,35 @@ def test_lossless_crop_reloads_same_tensor_and_real_model_outputs(db):
     expected_feature = features.session.run(None, {features.input_name: original})[0].reshape(-1)
     np.testing.assert_array_equal(features.feature(loaded), expected_feature)
     assert feature_cache.model_hash() != feature_cache.model_hash(settings.final_models_dir() / "beauty_scut.onnx")
+
+
+@pytest.mark.parametrize("raw", [np.nan, np.inf, -np.inf])
+def test_nonfinite_base_score_is_missing_not_clamped(monkeypatch, raw):
+    from types import SimpleNamespace
+    from app.services.scorer import BaseScorer, score_samples
+
+    scorer = BaseScorer.__new__(BaseScorer)
+    scorer.session = SimpleNamespace(run=lambda *args: [np.asarray([raw])])
+    scorer.input_name = "image"
+    image = np.zeros((64, 64, 3), dtype=np.uint8)
+    sample = SimpleNamespace(bbox=(0, 0, 64, 64), base_score=95)
+    with pytest.raises(ValueError, match="non-finite"):
+        scorer.score_raw(image, sample.bbox)
+    monkeypatch.setattr(scorer, "score_raw", lambda *args: raw)
+    with pytest.raises(ValueError, match="non-finite"):
+        scorer.score(image, sample.bbox)
+    monkeypatch.setattr(scorer, "score", lambda *args: raw)
+    score_samples(scorer, image, [sample])
+    assert sample.base_score is None
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf, 0.0])
+def test_invalid_embedding_cannot_reach_clustering(value):
+    from app.services.clustering import cluster_embeddings
+    from app.services.face_engine import _unit_embedding
+
+    vector = np.full(512, value, dtype=np.float32)
+    with pytest.raises(ValueError):
+        _unit_embedding(vector)
+    with pytest.raises(ValueError):
+        cluster_embeddings(vector[None, :])

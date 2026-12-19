@@ -15,7 +15,6 @@ import json
 import logging
 import shutil
 import traceback
-from contextvars import ContextVar
 from pathlib import Path
 
 import cv2
@@ -24,7 +23,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.db.models import Face, FaceIdentity, FaceScore, Job, PairComparison, UserRating, Video
+from app.db.models import Face, FaceIdentity, FaceScore, Job, PairComparison, UserRating, Video, VideoScore
 from app.services import frame_sampler
 from app.services import aggregator
 from app.services import runtime_settings
@@ -33,21 +32,19 @@ from app.services.jobs import (JobInterrupted, check_point, make_detail_updater,
                                register_handler, submit_job)
 from app.services.kv import get_work_dirs
 from app.services.clustering import cap_groups, cluster_embeddings, frame_constraints, merge_groups
-from app.services.scorer import BaseScorer
+from app.services.scorer import BaseScorer, score_samples
 from app.services.scanner import scan_all
 from app.services import thumbs
 
 log = logging.getLogger("sophos.pipeline")
 
-_CURRENT_SESSION: ContextVar[Session] = ContextVar("_CURRENT_SESSION", default=None)
-
 # R1/P1：单样本 identity 无投票修正，女性裁决用更严阈值（PLAN_v1.0.1 §1.2，写死）
 SINGLE_SAMPLE_FEMALE_THRESHOLD = 0.65
 
 # R6 保底（ADR-028）：性别门把视频全部 cluster 拒掉时，保底保留 1 个"证据
-# 尚可"的 cluster 的下限——fp 与 CLIP 女性均值都须 ≥ 此值（两票各过半）。
+# 尚可"的 cluster 的下限，按目标性别计算，优先使用 CLIP。
 # rep 质量下限 = min_quality × 此比例（"有效面容"仍须基本清晰，宁缺毋滥）。
-RESCUE_FEMALE_MIN = 0.50
+RESCUE_GENDER_MIN = 0.50
 RESCUE_QUALITY_RATIO = 0.5
 
 _OCCLUSION_CLEAN_BELOW = 0.6  # occlusion_score < 此值视为"干净样本"（PLAN §2.3）
@@ -74,6 +71,7 @@ def get_face_engine() -> FaceEngine:
                     det_name=settings.model_det,
                     emb_name=settings.model_emb,
                     gender_name=settings.model_gender,
+                    clip_enabled=settings.clip_enabled,
                 )
     return _engine
 
@@ -146,6 +144,8 @@ def _reset_video_faces(session: Session, video_id: int, *,
         # R5：同步清理缩略图（旧实现遗留孤儿文件——大库下无限累积）
         for iid in identity_ids:
             thumbs.remove_thumb(iid)
+    session.execute(delete(VideoScore).where(VideoScore.video_id == video_id))
+    session.execute(update(Video).where(Video.id == video_id).values(identity_count=0))
     session.execute(delete(Face).where(Face.video_id == video_id))
     session.execute(delete(FaceIdentity).where(FaceIdentity.video_id == video_id))
     session.commit()
@@ -245,12 +245,7 @@ def _collect_phase_samples(video: Video, frames_dir: Path, samples: list[FaceSam
                     max_pitch_deg=settings.max_pitch_deg,
                     clip_profile_max=settings.clip_profile_max,
                     source_frame=str(frame_path))
-                if scorer is not None:
-                    for sample in frame_samples:
-                        try:
-                            sample.base_score = scorer.score(img, sample.bbox)
-                        except ValueError:
-                            pass
+                score_samples(scorer, img, frame_samples)
                 collected += len(frame_samples)
                 samples.extend(frame_samples)
         except RuntimeError as exc:
@@ -259,75 +254,53 @@ def _collect_phase_samples(video: Video, frames_dir: Path, samples: list[FaceSam
     return collected
 
 
-def _gender_filter_detailed(groups: list[list[int]], samples: list[FaceSample]
+def _gender_filter_detailed(groups: list[list[int]], samples: list[FaceSample],
+                            selection: str | None = None
                             ) -> tuple[list[list[int]], list[dict]]:
-    """identity 级性别裁决，同时返回被拒 cluster 的证据（R6 保底用）。
-
-    返回 (kept, rejected)：rejected 元素为 {group, mean_fp, clip_mean}。
-    """
-    session = _CURRENT_SESSION.get()
-    selection = (runtime_settings.get_value(session, "gender_selection")
-                 if session is not None else settings.gender_selection)
+    """以目标性别的概率裁决，保底也使用同一方向的证据。"""
+    selection = selection or settings.gender_selection
     keep: list[list[int]] = []
     rejected: list[dict] = []
     for group in groups:
-        mean_fp = float(np.mean([samples[i].female_prob for i in group]))
+        face_probs = [samples[i].female_prob for i in group]
+        clip_probs = [samples[i].clip_female_prob for i in group]
+        if (not group or any(not 0 <= v <= 1 for v in face_probs)
+                or any(v is not None and not 0 <= v <= 1 for v in clip_probs)):
+            continue
+        if selection == "all":
+            keep.append(group)
+            continue
+        face_mean = float(np.mean(face_probs))
+        clip_mean = float(np.mean(clip_probs)) if None not in clip_probs else None
+        if selection == "male":
+            face_mean = 1.0 - face_mean
+            if clip_mean is not None:
+                clip_mean = 1.0 - clip_mean
         threshold = (settings.female_identity_threshold if len(group) > 1
                      else SINGLE_SAMPLE_FEMALE_THRESHOLD)
-        clip_mean = None
-        clip_fps = [samples[i].clip_female_prob for i in group]
-        if clip_fps and all(v is not None for v in clip_fps):
-            clip_mean = float(np.mean(clip_fps))
-        gender_pass = True
-        if selection == "female":
-            gender_pass = mean_fp >= threshold and (clip_mean is None
-                                                    or clip_mean >= settings.clip_gender_min)
-        elif selection == "male":
-            gender_pass = mean_fp <= 1 - threshold and (clip_mean is None
-                                                        or clip_mean <= 1 - settings.clip_gender_min)
-        if not gender_pass:
-            rejected.append({"group": group, "mean_fp": mean_fp,
-                             "clip_mean": clip_mean})
-            continue
-        keep.append(group)
+        if face_mean >= threshold and (clip_mean is None or clip_mean >= settings.clip_gender_min):
+            keep.append(group)
+        else:
+            rejected.append({"group": group, "face_mean": face_mean, "clip_mean": clip_mean})
     return keep, rejected
 
 
 def _gender_filter(groups: list[list[int]], samples: list[FaceSample]) -> list[list[int]]:
-    """identity 级女性裁决（R1/P1，ADR-014；R2 加 CLIP 一致同意票）。兼容旧签名。
-
-    - 组均值稀释男性偶发误判（组内绝大多数帧 fp<0.5 才会被拒）；
-    - 单样本 identity 无投票修正，用更严的 SINGLE_SAMPLE_FEMALE_THRESHOLD；
-    - R2：CLIP 可用时须**一致同意**（组内 CLIP 女性均值 ≥ clip_gender_min）——
-      genderage 在部分男性脸上高置信误判（实测 fp≥0.83），双模型合取堵漏；
-    - 未过阈值 → 整组连同样本删除（面容库只含女性语义）。
-    """
-    keep, _rejected = _gender_filter_detailed(groups, samples)
-    return keep
+    return _gender_filter_detailed(groups, samples)[0]
 
 
 def _rescue_group(rejected: list[dict], samples: list[FaceSample]) -> list[list[int]]:
-    """性别门全拒时的保底（R6，ADR-028）：每个视频原则上保留 ≥1 张有效面容。
-
-    用户语义（宁缺毋滥的两面）：面容库不为凑数保留低质量面容，但一个
-    明明有女性出镜的视频也不应因门控边际误判而颗粒无收。规则：
-    - 证据下限：以 CLIP 为优先女性证据，模型缺失时回退 face-only；纯男性
-      证据仍为 0；两模型完全相反时降级保最优待复查；
-    - 质量下限：rep（组内最优样本）质量 ≥ min_quality × RESCUE_QUALITY_RATIO，
-      且 rep 非侧脸（与 allow_side_rep=false 的主链口径一致）；
-    - 只保质量最优的 1 个 cluster（不凑数）；全遮挡组不保底。
-    """
+    """全拒时只保底一个有干净样本的组。CLIP 优先，分歧组排在一致组之后。"""
     best: tuple[tuple, list[int]] | None = None
     for item in rejected:
         group = item["group"]
-        female_evidence = (item["clip_mean"] if item["clip_mean"] is not None
-                           else item["mean_fp"])
-        if female_evidence < RESCUE_FEMALE_MIN:
+        evidence = item["clip_mean"] if item["clip_mean"] is not None else item["face_mean"]
+        if evidence < RESCUE_GENDER_MIN:
             continue
         ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))
         rep = samples[ranked[0]]
         q = rep.quality_score or 0.0
-        if q < settings.min_quality * RESCUE_QUALITY_RATIO:
+        if not settings.min_quality * RESCUE_QUALITY_RATIO <= q <= 1:
             continue
         if _POSE_RANK.get(rep.pose_class or "", 3) >= 2:
             continue  # 侧脸 rep：整组是侧脸，保底也应保"完整面庞"
@@ -335,7 +308,7 @@ def _rescue_group(rejected: list[dict], samples: list[FaceSample]) -> list[list[
         if not clean:
             continue  # 全遮挡：进库也会被置空 embedding，无个性化价值
         clip_disagreement = (item["clip_mean"] is not None
-                             and item["mean_fp"] < RESCUE_FEMALE_MIN)
+                             and item["face_mean"] < RESCUE_GENDER_MIN)
         key = (clip_disagreement,
                _POSE_RANK.get(rep.pose_class or "", 3), -q)
         if best is None or key < best[0]:
@@ -443,7 +416,6 @@ def _persist_groups(session: Session, video: Video,
 def _process_video(session: Session, engine: FaceEngine, video: Video,
                    job: Job | None = None, set_detail=None,
                    force_refresh: bool = False) -> dict:
-    token = _CURRENT_SESSION.set(session)
     _reset_video_faces(session, video.id, force_refresh=force_refresh)
     video.status = "processing"
     video.status_msg = None
@@ -481,12 +453,7 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
                 max_pitch_deg=settings.max_pitch_deg,
                 clip_profile_max=settings.clip_profile_max,
                 source_frame=str(frame_path))
-            if scorer is not None:
-                for s in frame_samples:
-                    try:
-                        s.base_score = scorer.score(img, s.bbox)
-                    except ValueError:
-                        pass  # 裁剪过小
+            score_samples(scorer, img, frame_samples)
             samples.extend(frame_samples)
 
         if set_detail is not None:
@@ -522,7 +489,8 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
                 **constraints)
             n_after_cluster = len(groups)
             # R6：性别裁决同时记下被拒 cluster 的证据（全部被拒时供保底复核）
-            groups, rejected_by_gender = _gender_filter_detailed(groups, samples)
+            groups, rejected_by_gender = _gender_filter_detailed(
+                groups, samples, runtime_settings.get_value(session, "gender_selection"))
             dropped_gender_groups = n_after_cluster - len(groups)
             # R4(P1)：双层 merge（高置信直接 + 中等相似谨慎）+ 同帧共现一票否决；
             # R6(P1)：第三层单样本同人合并（碎片主因），阈值更严（0.74）
@@ -546,16 +514,15 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
                 log.info("video %s face cap: %d -> %d (max_faces_per_person=%d, "
                          "floor=%.2f)", video.id, before_cap, len(groups),
                          max_per_person, settings.cap_merge_floor)
-            # R6（ADR-028）保底：性别门把全视频拒光时，若仍有"两票各过半"
-            # 的边际 cluster，保 1 张，避免明明有女性出镜的视频颗粒无收
+            # 仅在性别门全部拒绝时尝试保底。
             if not groups and rejected_by_gender:
                 rescued = _rescue_group(rejected_by_gender, samples)
                 if rescued:
                     groups = rescued
                     rescued_groups = len(groups)
                     log.info("video %s gender gate rejected all clusters; "
-                             "rescued 1 borderline cluster (fp/clip >= %.2f)",
-                             video.id, RESCUE_FEMALE_MIN)
+                             "rescued 1 borderline cluster (target evidence >= %.2f)",
+                             video.id, RESCUE_GENDER_MIN)
             log.info("video %s clustering: %d groups -> gender-filter -%d -> "
                      "merge -> cap -%d -> rescue +%d", video.id, n_after_cluster,
                      dropped_gender_groups, cap_merged_groups, rescued_groups)
@@ -565,7 +532,6 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
                 frames=frames, interval_sec=settings.sample_interval_sec)
     finally:
         frame_sampler.cleanup_frames(frames_dir)
-        _CURRENT_SESSION.reset(token)
 
     video.status = "done"
     video.identity_count = n_identities
@@ -616,7 +582,7 @@ def _submit_next_batch(session: Session, current_params: dict) -> Job | None:
 
 def process_handler(session: Session, job: Job, params: dict) -> None:
     engine = get_face_engine()  # 模型缺失 → 异常 → job failed（信息明确）
-    if not engine.clip_ready:
+    if settings.clip_enabled and not engine.clip_ready:
         log.warning("CLIP second-opinion model missing (clip_vitb32_face.onnx / "
                     "clip_vitb32_prompts.npz); gender gating degraded to genderage-only "
                     "(run scripts/export_clip_gender.py, see data/models/README.md)")

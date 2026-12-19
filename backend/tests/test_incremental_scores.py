@@ -354,3 +354,112 @@ def test_restore_api_uses_queued_publication_handler(client, db, published, monk
     assert job["status"] == "done", job.get("error")
     db.expire_all()
     assert score_runs.active_run_id(db) == run_id
+
+
+@pytest.mark.parametrize("change", [
+    "quality", "base", "embedding", "zero_embedding", "missing_rep", "wrong_rep",
+    "deleted", "revision", "wrong_version", "wrong_run", "bad_score", "bad_cache",
+    "processing", "failed", "pending", "missing", "count",
+])
+def test_stale_top_identity_never_takes_a_ranked_slot(db, published, change):
+    _, run_id, identities = published
+    identity = identities[-1]
+    video_id = identity.video_id
+    score = db.query(FaceScore).filter_by(identity_id=identity.id).one()
+    rep = db.get(Face, identity.rep_face_id)
+    assert videos.get_video(video_id, db=db)["final_score"] == 99.99
+    if change == "quality":
+        rep.quality_score = 0.7
+    elif change == "base":
+        score.base_score = 88
+    elif change == "embedding":
+        identity.mean_embedding = identities[0].mean_embedding
+    elif change == "zero_embedding":
+        identity.mean_embedding = bytes(512 * 4)
+    elif change == "missing_rep":
+        db.delete(rep)
+    elif change == "wrong_rep":
+        rep.identity_id = identities[0].id
+    elif change == "deleted":
+        db.delete(identity)
+    elif change == "revision":
+        score.pers_input_revision = "obsolete"
+    elif change == "wrong_version":
+        score.pers_model_version = "v2"
+    elif change == "wrong_run":
+        score.pers_run_id = run_id + 1
+    elif change == "bad_score":
+        score.personalized_score = float("inf")
+    elif change == "bad_cache":
+        db.get(VideoScore, video_id).personalized_final = float("inf")
+    elif change == "count":
+        identity.n_samples += 1
+    else:
+        db.get(Video, video_id).status = change
+    db.commit()
+    for sort in ("final_score", "personalized_final"):
+        pages = [videos.list_videos(page=i, page_size=1, sort=sort, db=db)["items"][0]
+                 for i in (1, 2, 3)]
+        assert [row["final_score"] for row in pages] == [50, 0.01, None]
+        assert pages[-1]["id"] == video_id
+    assert videos.get_video(video_id, db=db)["personalized_final"] is None
+    listing = videos.list_videos(sort="filename", db=db)
+    assert next(i for i in listing["items"] if i["id"] == video_id)["final_score"] is None
+
+
+@pytest.mark.parametrize("change", ["run_status", "model", "pointer", "malformed"])
+def test_publication_mismatch_keeps_personal_ranking_pending(db, published, change):
+    from app.db.models import ScoreRun
+
+    _, run_id, _ = published
+    run = db.get(ScoreRun, run_id)
+    if change == "run_status":
+        run.status = "ready"
+    elif change == "model":
+        run.model_version = "v2"
+    elif change == "pointer":
+        db.get(KVSetting, "active_score_run_id").value = "999999"
+    else:
+        db.get(KVSetting, "active_score_run_id").value = "{"
+    db.commit()
+    items = videos.list_videos(db=db)["items"]
+    assert all(item["score_status"] == "pending" and item["final_score"] is None for item in items)
+    assert all(item["base_final"] == 50 for item in items)
+
+
+def test_stale_base_and_reset_before_failed_extraction(db, published, monkeypatch):
+    from app.services import pipeline
+
+    _, _, identities = published
+    identity = identities[-1]
+    video = db.get(Video, identity.video_id)
+    video.identity_count = 1
+    db.get(VideoScore, video.id).base_final = float("inf")
+    db.commit()
+    items = videos.list_videos(sort="base_final", db=db)["items"]
+    assert items[-1]["id"] == video.id and items[-1]["base_final"] is None
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("sampling failed")
+
+    monkeypatch.setattr(pipeline.frame_sampler, "sample_frames", fail)
+    monkeypatch.setattr(pipeline, "get_scorer", lambda: None)
+    with pytest.raises(RuntimeError, match="sampling failed"):
+        pipeline._process_video(db, None, video)
+    db.rollback()
+    assert db.get(VideoScore, video.id) is None
+    assert video.identity_count == 0
+    assert videos.get_video(video.id, db=db)["final_score"] is None
+
+
+def test_corrupt_ready_record_cannot_republish_infinity(db, published):
+    models, _, _ = published
+    added = add_identity(db, 2)
+    incremental_scores.score_video(db, models, added.video_id)
+    record = db.query(IncrementalIdentityScore).one()
+    record.score = float("inf")
+    db.query(FaceScore).filter_by(identity_id=added.id).one().personalized_score = None
+    db.commit()
+    assert incremental_scores.score_video(db, models, added.video_id)["ready"] == 1
+    assert record.score == pytest.approx(25.005)
+    assert videos.get_video(added.video_id, db=db)["final_score"] == 25

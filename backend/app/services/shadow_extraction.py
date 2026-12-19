@@ -15,10 +15,10 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db.models import (ExtractionRun, MediaSource, ShadowIdentity,
                            ShadowObservation, SourceRevision, Video)
-from app.services import thumbs
+from app.services import runtime_settings, thumbs
 from app.services.face_engine import (FaceSample, align_face, is_truncated,
                                       kps_outside, occlusion_score, quality_score)
-from app.services.face_engine import portrait_crop
+from app.services.face_engine import portrait_crop, square_crop
 from app.services.frame_sampler import sample_frames
 from app.services.jobs import Job, check_point
 from app.services.pipeline import (_collect_phase_samples, _gender_filter_detailed,
@@ -52,18 +52,20 @@ def _json(value: object) -> str:
                       separators=(",", ":"))
 
 
-def _config() -> dict:
+def _config(session: Session) -> dict:
     keys = (
         "sample_interval_sec", "phase_resample_enabled", "phase_resample_max_frames",
         "det_threshold", "min_face_size", "min_quality", "max_yaw_deg",
         "max_pitch_deg", "clip_profile_max", "cluster_threshold",
         "merge_threshold", "merge_review_threshold",
         "merge_cooccur_tolerance_sec", "merge_singleton_threshold",
-        "gender_selection", "female_identity_threshold", "clip_gender_min",
+        "clip_enabled", "female_identity_threshold", "clip_gender_min",
         "max_faces_per_person", "cap_merge_floor", "require_frontal_rep",
         "rare_frontal_ratio", "model_det", "model_emb", "model_gender",
     )
-    return {key: getattr(settings, key) for key in keys}
+    config = {key: getattr(settings, key) for key in keys}
+    config["gender_selection"] = runtime_settings.get_value(session, "gender_selection")
+    return config
 
 
 def _model_manifest() -> dict:
@@ -101,7 +103,7 @@ def _remove_shadow_rows(session: Session, run_id: int, thumbs_root: Path) -> Non
 
 def create_run(session: Session, video: Video) -> ExtractionRun:
     revision = _current_revision(session, video)
-    config = _config()
+    config = _config(session)
     models = _model_manifest()
     config_hash = hashlib.sha256(_json({
         "config": config, "models": models,
@@ -201,13 +203,21 @@ def _relaxed_samples(frames: list[Path], engine, offsets: tuple[float, ...] = (0
                 if (is_truncated(detection.bbox, frame_width, frame_height)
                         or kps_outside(detection.kps, frame_width, frame_height)):
                     continue
+                quality = quality_score(image, detection.bbox)
+                if not (0 <= quality <= 1 and 0 <= detection.det_score <= 1):
+                    continue
+                aligned = align_face(image, detection.kps)
+                clip = engine.clip_probs(square_crop(image, detection.bbox)) if engine.clip_ready else None
+                if clip and not 0 <= clip.profile_probability <= settings.clip_profile_max:
+                    continue
                 candidates.append(FaceSample(
                     bbox=detection.bbox, det_score=detection.det_score,
-                    quality_score=quality_score(image, detection.bbox),
-                    female_prob=0.5,
+                    quality_score=quality,
+                    clip_female_prob=clip.female_probability if clip else None,
+                    clip_profile_prob=clip.profile_probability if clip else None,
+                    female_prob=engine.female_prob(aligned),
                     timestamp_sec=frame_index * settings.sample_interval_sec + offset,
-                    aligned=align_face(image, detection.kps),
-                    embedding=engine.embed(align_face(image, detection.kps)),
+                    aligned=aligned, embedding=engine.embed(aligned),
                     source_frame=str(frame_path)))
     if not candidates:
         return []
@@ -278,7 +288,8 @@ def execute_run(session: Session, run: ExtractionRun, engine, job: Job,
             np.stack([sample.embedding for sample in samples]) if samples else np.empty((0, 0)),
             threshold=settings.cluster_threshold,
             **constraints)
-        groups, rejected = _gender_filter_detailed(groups, samples)
+        selection = json.loads(run.config_json).get("gender_selection")
+        groups, rejected = _gender_filter_detailed(groups, samples, selection)
         rescued_groups = 0
         if not groups and rejected:
             rescued = _rescue_group(rejected, samples)

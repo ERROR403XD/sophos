@@ -218,3 +218,23 @@ def test_legacy_registration_and_deactivation_pointer(
                for row in db.execute(select(FaceScore)).scalars())
     current_video = db.get(VideoScore, video.id)
     assert current_video.final_score == current_video.base_final
+
+
+@pytest.mark.parametrize("corruption", ["identity", "aggregate", "owner"])
+def test_bad_candidate_cannot_replace_active_publication(db, ready_model, run_data, corruption):
+    video, identities = run_data
+    active = score_runs.build_score_run(db, ready_model, "v1")
+    score_runs.materialize_run(db, active.id)
+    candidate = score_runs.build_score_run(db, ready_model, "v1")
+    if corruption == "identity":
+        db.query(IdentityScoreRun).filter_by(run_id=candidate.id).first().score = float("inf")
+    elif corruption == "aggregate":
+        db.query(VideoScoreRun).filter_by(run_id=candidate.id).one().personalized_final = 101
+    else:
+        db.get(Face, identities[0].rep_face_id).identity_id = identities[1].id
+    db.commit()
+    with pytest.raises(ValueError):
+        score_runs.materialize_run(db, candidate.id, expected_previous_run=active.id)
+    db.rollback()
+    assert score_runs.active_run_id(db) == active.id
+    assert db.get(VideoScore, video.id).score_model_version == f"pers:v1:run:{active.id}"

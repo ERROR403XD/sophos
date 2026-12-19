@@ -19,7 +19,10 @@ import numpy as np
 
 def cosine_matrix(embs: np.ndarray) -> np.ndarray:
     """L2 归一化向量的余弦相似度矩阵（clip 到 [0,1] 只留正相似）。"""
-    e = embs / np.maximum(1e-9, np.linalg.norm(embs, axis=1, keepdims=True))
+    norms = np.linalg.norm(embs, axis=1, keepdims=True)
+    if not np.isfinite(norms).all() or np.any(norms <= 1e-9):
+        raise ValueError("invalid clustering embedding")
+    e = embs / norms
     sim = e @ e.T
     return np.clip(sim, 0.0, 1.0)
 

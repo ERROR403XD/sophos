@@ -149,6 +149,7 @@ def training_data(db):
     db.commit()
     for ident in good + bad:
         ident.video_id = v.id
+        db.get(Face, ident.rep_face_id).video_id = v.id
     db.commit()
     aggregator.recompute_video(db, v.id)
     return {"good": good, "bad": bad, "video": v}
@@ -165,7 +166,7 @@ def test_train_rejects_when_not_enough(db, model_dir):
 
 
 def test_analysis_face_ratings_join_training_set(db):
-    embedding = np.zeros(10, dtype=np.float32)
+    embedding = np.zeros(personalizer.FEATURE_DIM - 2, dtype=np.float32)
     embedding[0] = 1.0
     face = AnalysisFace(token="123456789012", face_index=0,
                         embedding=embedding.tobytes(), base_score=70.0,
@@ -677,3 +678,56 @@ def test_list_versions_numeric_order(tmp_path, monkeypatch):
     (out / "vweird.meta.json").write_text("{}", encoding="utf-8")  # 手工杂项：无 version 字段，不入列表
     versions = [m["version"] for m in personalizer.list_versions(tmp_path)]
     assert versions == ["v11", "v10", "v9", "v2", "v1"]
+
+
+@pytest.mark.parametrize("name,value", [
+    ("w", np.nan), ("b", np.inf), ("x_std", 0), ("x_std", -1),
+    ("x_mean", -np.inf), ("x_std", np.inf),
+])
+def test_invalid_model_fails_import_load_and_prediction(model_dir, name, value):
+    from app.services import scoring_inputs
+
+    folder = model_dir / "personalizer"
+    folder.mkdir(parents=True)
+    arrays = {"w": np.ones(514), "b": np.array(0.0),
+              "x_mean": np.zeros(514), "x_std": np.ones(514)}
+    arrays[name].flat[0] = value
+    np.savez(folder / "v1.npz", **arrays)
+    (folder / "v1.meta.json").write_text(json.dumps({
+        "version": "v1", "output": "linear", "feature_schema": personalizer.FEATURE_SCHEMA_ID,
+        "label_schema": personalizer.EXPECTED_LABEL_SCHEMA}))
+    with pytest.raises(ValueError):
+        personalizer._load(model_dir, "v1")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        for path in folder.iterdir():
+            z.write(path, path.name)
+    with pytest.raises(ValueError):
+        personalizer.import_version(model_dir, archive.getvalue())
+    assert not (folder / "v2.npz").exists()
+    with pytest.raises(ValueError):
+        scoring_inputs.predict(arrays, np.ones(514))
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_nonfinite_inputs_excluded_before_percentiles(value):
+    from app.services import scoring_inputs
+
+    good = np.ones(512, dtype=np.float32).tobytes()
+    bad = np.full(512, value, dtype=np.float32).tobytes()
+    for vector, base, quality in [(bad, 50, 0.7), (good, value, 0.7), (good, 50, value),
+                                  (good, 101, 0.7), (good, 50, -0.1), (bytes(2048), 50, 1)]:
+        assert scoring_inputs.feature_values(vector, base, quality, 514) is None
+    features = scoring_inputs.feature_values(good, None, None, 514)
+    np.testing.assert_array_equal(features[-2:], [0.5, 0])
+    with pytest.raises(ValueError):
+        personalizer.percentile_scores([1.0, value])
+
+
+def test_normalization_overflow_rejected_before_clipping():
+    from app.services import scoring_inputs
+
+    model = {"w": np.ones(1), "x_mean": np.zeros(1),
+             "x_std": np.array([1e-300]), "b": 0}
+    with pytest.raises(ValueError):
+        scoring_inputs.predict(model, np.array([1e300]))

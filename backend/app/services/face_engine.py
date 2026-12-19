@@ -395,7 +395,7 @@ class FaceEngine:
                  clip_name: str = "clip_vitb32_face.onnx",
                  clip_prompts_name: str = "clip_vitb32_prompts.npz",
                  headpose_name: str = "headpose_resnet18.onnx",
-                 providers=None):
+                 providers=None, clip_enabled: bool = True):
         models_dir = Path(models_dir)
         for name in (det_name, emb_name, gender_name):
             if not (models_dir / name).is_file():
@@ -429,7 +429,7 @@ class FaceEngine:
         self.clip_prompts = None
         clip_path = models_dir / clip_name
         prompts_path = models_dir / clip_prompts_name
-        if clip_path.is_file() and prompts_path.is_file():
+        if clip_enabled and clip_path.is_file() and prompts_path.is_file():
             self.clip_session = ort.InferenceSession(str(clip_path), providers=providers,
                                                      sess_options=_so)
             z = np.load(prompts_path, allow_pickle=False)
@@ -471,7 +471,9 @@ class FaceEngine:
         e_in = self.emb_session.get_inputs()[0].name
         out = self.emb_session.run(None, {e_in: blob})[0]
         vec = np.asarray(out).reshape(-1).astype(np.float32)
-        return vec / max(1e-9, float(np.linalg.norm(vec)))
+        if vec.shape != (512,):
+            raise ValueError("invalid MobileFaceNet output dimension")
+        return _unit_embedding(vec)
 
     # ---- R2：CLIP 第二意见（性别 + 侧脸，零样本双任务）----
 
@@ -501,6 +503,8 @@ class FaceEngine:
         blob = x.transpose(2, 0, 1)[None]
         r = np.asarray(self.headpose_session.run(None, {self.headpose_input: blob})[0]) \
             .reshape(3, 3)
+        if not np.isfinite(r).all():
+            raise ValueError("invalid head pose matrix")
         sy = math.sqrt(r[0, 0] ** 2 + r[1, 0] ** 2)
         if sy < 1e-6:
             pitch = math.degrees(math.atan2(-r[1, 2], r[1, 1]))
@@ -523,17 +527,18 @@ class FaceEngine:
             raise RuntimeError("CLIP not available (missing clip_vitb32_face.onnx/prompts)")
         p = self.clip_prompts
         x = crop_bgr[:, :, ::-1].astype(np.float32) / 255.0
+        if not np.isfinite(p["std"]).all() or np.any(p["std"] <= 0):
+            raise ValueError("invalid CLIP standard deviation")
         x = (x - p["mean"]) / p["std"]
         blob = x.transpose(2, 0, 1)[None].copy()
         c_in = self.clip_session.get_inputs()[0].name
         pooled = np.asarray(self.clip_session.run(None, {c_in: blob})[0]).reshape(-1)
         img = p["proj"] @ pooled  # → 共享空间 512
-        img = img / max(1e-9, float(np.linalg.norm(img)))
+        img = _unit_embedding(img)
 
         def _pair(matrix: np.ndarray) -> float:
             sims = p["logit_scale"] * (matrix @ img)  # [2]
-            e = np.exp(sims - sims.max())
-            probs = e / e.sum()
+            probs = softmax(sims)
             return float(probs[0])  # 第 0 类 = female / frontal / clear
 
         frontal_probability = _pair(p["pose"])
@@ -560,13 +565,16 @@ class FaceEngine:
         frame_h, frame_w = img_bgr.shape[:2]
         samples: list[FaceSample] = []
         for det in self.detect(img_bgr, det_thresh=det_thresh):
+            if (not np.isfinite(det.bbox).all() or not np.isfinite(det.kps).all()
+                    or not 0 <= det.det_score <= 1):
+                continue
             x1, y1, x2, y2 = det.bbox
             if min(x2 - x1, y2 - y1) < min_face:
                 continue
             if is_truncated(det.bbox, frame_w, frame_h) or kps_outside(det.kps, frame_w, frame_h):
                 continue
             q = quality_score(img_bgr, det.bbox)
-            if q < min_quality:
+            if not min_quality <= q <= 1:
                 continue
             if self.headpose_ready:
                 yaw, pitch = self.headpose(square_crop(img_bgr, det.bbox))
@@ -574,7 +582,7 @@ class FaceEngine:
                 yaw, pitch, _ = estimate_pose(det.kps)
             pose_class = ("frontal" if abs(yaw) <= 15
                           else "near" if abs(yaw) <= 45 else "side")
-            if abs(yaw) > max_yaw_deg or abs(pitch) > max_pitch_deg:
+            if not (abs(yaw) <= max_yaw_deg and abs(pitch) <= max_pitch_deg):
                 continue
             aligned = align_face(img_bgr, det.kps)
             clip_fp = clip_pp = None
@@ -584,22 +592,35 @@ class FaceEngine:
                 clip = self.clip_probs(crop)
                 # 注：CLIP occluded 在紧裁剪上误报高（lena 实测 0.795），不作遮挡依据，
                 # 仅记录返回值供审计；遮挡判定维持下半区纹理启发式（R2 结论）。
-                if clip.profile_probability > clip_profile_max:
+                clip_fp = clip.female_probability
+                clip_pp = clip.profile_probability
+                if not (0 <= clip_fp <= 1 and 0 <= clip_pp <= clip_profile_max):
                     continue  # R2：CLIP 判近背面剪影 → 剔除
 
+            female_prob = self.female_prob(aligned)
+            if not (0 <= female_prob <= 1 and 0 <= occ <= 1):
+                continue
             samples.append(FaceSample(
                 bbox=det.bbox, det_score=det.det_score, quality_score=q,
-                female_prob=self.female_prob(aligned),
+                female_prob=female_prob,
                 timestamp_sec=timestamp_sec,
                 aligned=aligned, embedding=self.embed(aligned),
                 pose_yaw=yaw, pose_pitch=pitch, pose_class=pose_class,
                 occlusion_score=occ,
-                clip_female_prob=clip.female_probability,
-                clip_profile_prob=clip.profile_probability,
+                clip_female_prob=clip_fp, clip_profile_prob=clip_pp,
                 source_frame=source_frame))
         return samples
 
 
+def _unit_embedding(vector: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(vector))
+    if not math.isfinite(norm) or norm <= 1e-9:
+        raise ValueError("invalid face or CLIP embedding")
+    return vector / norm
+
+
 def softmax(x: np.ndarray) -> np.ndarray:
+    if x.size == 0 or not np.isfinite(x).all():
+        raise ValueError("invalid classification logits")
     e = np.exp(x - np.max(x))
     return e / e.sum()

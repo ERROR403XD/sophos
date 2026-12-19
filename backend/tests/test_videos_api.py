@@ -1,8 +1,7 @@
 """R1(P5) 视频按库筛选测试：library 参数、/libraries 端点、与 q/status 叠加。"""
 import pytest
 
-from app.db.models import Video
-from app.db.models import VideoScore
+from app.db.models import Face, FaceIdentity, FaceScore, Video, VideoScore
 
 
 @pytest.fixture()
@@ -69,6 +68,14 @@ def test_libraries_endpoint(client, two_libs):
 
 def test_video_api_exposes_score_source(client, db, two_libs):
     va, _, _, _ = two_libs
+    face = Face(video_id=va.id, quality_score=0.8)
+    db.add(face)
+    db.flush()
+    identity = FaceIdentity(video_id=va.id, n_samples=1, rep_face_id=face.id)
+    db.add(identity)
+    db.flush()
+    face.identity_id = identity.id
+    db.add(FaceScore(identity_id=identity.id, base_score=70, base_model_version="scut-v1"))
     db.add(VideoScore(video_id=va.id, final_score=72.0, base_final=70.0,
                       personalized_final=None, identity_count=1,
                       score_model_version="base:scut-v1:run:7"))

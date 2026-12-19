@@ -152,9 +152,14 @@ def test_relaxed_rescue_keeps_only_best_detected_face(monkeypatch):
                                 dtype=np.float32)
 
     class Engine:
+        clip_ready = False
+
         def detect(self, image, det_thresh):
             assert det_thresh < 0.5
             return [Detection(0.4, 0.1), Detection(0.8, 0.2)]
+
+        def female_prob(self, aligned):
+            return 0.8
 
         def embed(self, aligned):
             return np.linspace(0, 1, 8, dtype=np.float32)
@@ -175,11 +180,16 @@ def test_relaxed_rescue_keeps_only_best_detected_face(monkeypatch):
     assert result[0].det_score == 0.8
 
 
-def test_execute_run_rescues_gender_rejected_cluster(db, monkeypatch, tmp_path):
+@pytest.mark.parametrize("selection,prob", [("male", 0.45), ("female", 0.55)])
+def test_execute_run_rescues_gender_rejected_cluster(db, monkeypatch, tmp_path, selection, prob):
     import cv2
+    from app.services import runtime_settings
 
     video = _video(db, 22)
+    runtime_settings.set_values(db, {"gender_selection": selection})
     run = shadow_extraction.create_run(db, video)
+    assert json.loads(run.config_json)["gender_selection"] == selection
+    runtime_settings.set_values(db, {"gender_selection": "all"})
     embedding = np.linspace(0, 1, 8, dtype=np.float32)
     frame_path = tmp_path / "frame.jpg"
     cv2.imwrite(str(frame_path), np.zeros((480, 640, 3), dtype=np.uint8))
@@ -187,7 +197,7 @@ def test_execute_run_rescues_gender_rejected_cluster(db, monkeypatch, tmp_path):
     class Engine:
         def process_frame(self, image, **kwargs):
             sample = _sample(0, embedding)
-            sample.female_prob = 0.55
+            sample.female_prob = prob
             sample.pose_class = "frontal"
             sample.pose_yaw = 1.0
             sample.quality_score = 0.9

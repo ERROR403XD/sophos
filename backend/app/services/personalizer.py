@@ -155,13 +155,9 @@ def identity_features(session: Session, identity_ids: list[int] | None = None
         stmt = stmt.where(FaceIdentity.id.in_(identity_ids))
     feats: dict[int, np.ndarray] = {}
     for iid, emb, base_score, quality in session.execute(stmt).all():
-        if emb is None:
-            continue  # fully-occluded：无干净样本 embedding，剔除出个性化链路
-        base = (base_score if base_score is not None else 50.0) / 100.0
-        q = quality if quality is not None else 0.0
-        feats[iid] = np.concatenate(
-            [np.frombuffer(emb, dtype=np.float32),
-             np.array([base, q], dtype=np.float32)])
+        values = scoring_inputs.feature_values(emb, base_score, quality, FEATURE_DIM)
+        if values is not None:
+            feats[iid] = values
     return feats
 
 
@@ -172,13 +168,9 @@ def _analysis_features(session: Session) -> dict[int, np.ndarray]:
     ).all()
     feats: dict[int, np.ndarray] = {}
     for face_id, emb, base_score, quality in rows:
-        if emb is None:
-            continue
-        base = (base_score if base_score is not None else 50.0) / 100.0
-        q = quality if quality is not None else 0.0
-        feats[-face_id] = np.concatenate(
-            [np.frombuffer(emb, dtype=np.float32),
-             np.array([base, q], dtype=np.float32)])
+        values = scoring_inputs.feature_values(emb, base_score, quality, FEATURE_DIM)
+        if values is not None:
+            feats[-face_id] = values
     return feats
 
 
@@ -272,6 +264,8 @@ def percentile_scores(raws: list[float] | np.ndarray) -> np.ndarray:
     median 50 rather than artificial 0/100 extremes.
     """
     raw = np.asarray(raws, dtype=np.float64)
+    if raw.ndim != 1 or not np.isfinite(raw).all():
+        raise ValueError("invalid percentile inputs")
     if raw.size == 0:
         return np.empty(0, dtype=np.float64)
     if raw.size == 1 or np.all(raw == raw[0]):
@@ -416,10 +410,13 @@ def _load(models_dir: Path, version: str) -> dict:
                 meta = loaded
         except (ValueError, OSError):
             pass
+    if not {"w", "b", "x_mean", "x_std"}.issubset(z.files):
+        raise ValueError("model is missing linear parameters")
     dim = int(z["w"].shape[0]) if z["w"].ndim == 1 else 0
     if dim != FEATURE_DIM:
         raise ValueError(
             f"feature dimension mismatch: model has {dim}, expected {FEATURE_DIM}")
+    scoring_inputs.validate_linear_model(z, dim)
     feature_schema = meta.get("feature_schema")
     label_schema = meta.get("label_schema")
     output = meta.get("output")
@@ -440,11 +437,11 @@ def _load(models_dir: Path, version: str) -> dict:
             shared_arrays = {name: float(z[name]) for name in (
                 "base_scale", "like_threshold", "like_temperature")}
             shared_arrays["projection"] = z["projection"]
-            preference_learning.validate_model({"w": z["w"], "b": float(z["b"]),
+            preference_learning.validate_model({"w": z["w"], "b": float(z["b"].item()),
                 "x_mean": z["x_mean"], "x_std": z["x_std"], **shared_arrays})
         except (KeyError, TypeError) as exc:
             raise ValueError("shared preference model is missing its parameter contract") from exc
-    return {"w": z["w"], "b": float(z["b"]), "x_mean": z["x_mean"], "x_std": z["x_std"],
+    return {"w": z["w"], "b": float(z["b"].item()), "x_mean": z["x_mean"], "x_std": z["x_std"],
             **shared_arrays, "label_schema": label_schema,
             "output": output, "meta": meta,
             "model_hash": hashlib.sha256(model_bytes).hexdigest(),
@@ -508,12 +505,9 @@ def apply_version(session: Session, models_dir: Path, version: str,
             break
         last_id = rows[-1][0]
         for iid, emb, base_score, quality in rows:
-            if emb is None:
-                continue  # fully-occluded：无干净样本 embedding，剔出个性化链路
-            base = (base_score if base_score is not None else 50.0) / 100.0
-            q = quality if quality is not None else 0.0
-            x = np.concatenate([np.frombuffer(emb, dtype=np.float32),
-                                np.array([base, q], dtype=np.float32)])
+            x = scoring_inputs.feature_values(emb, base_score, quality, FEATURE_DIM)
+            if x is None:
+                continue
             ids.append(iid)
             raws.append(scoring_inputs.predict(m, x))
         scanned += len(rows)
@@ -540,7 +534,8 @@ def apply_version(session: Session, models_dir: Path, version: str,
         stmt = stmt.on_conflict_do_update(
             index_elements=[FaceScore.identity_id],
             set_={"personalized_score": stmt.excluded.personalized_score,
-                  "pers_model_version": stmt.excluded.pers_model_version})
+                  "pers_model_version": stmt.excluded.pers_model_version,
+                  "pers_run_id": None, "pers_input_revision": None})
         session.execute(stmt)
         session.commit()
         updated += len(payload)
@@ -681,7 +676,7 @@ def import_version(models_dir: Path, payload: bytes) -> dict:
     try:
         z = np.load(io.BytesIO(zf.read(npz_name)))
         w, x_mean, x_std = np.asarray(z["w"]), np.asarray(z["x_mean"]), np.asarray(z["x_std"])
-        b = float(z["b"])
+        b = float(z["b"].item())
     except (zipfile.BadZipFile, KeyError, ValueError, TypeError) as exc:
         raise ValueError(
             "model archive is missing required arrays (w/b/x_mean/x_std)") from exc
@@ -693,6 +688,7 @@ def import_version(models_dir: Path, payload: bytes) -> dict:
             f"feature dimension mismatch: archive has {dim}, this Sophos expects "
             f"{FEATURE_DIM} (export likely from a version with a different "
             f"feature layout)")
+    scoring_inputs.validate_linear_model(z, dim)
     if meta.get("feature_schema") != FEATURE_SCHEMA_ID:
         raise ValueError("model archive feature schema is incompatible")
     from app.services import preference_learning
@@ -710,6 +706,8 @@ def import_version(models_dir: Path, payload: bytes) -> dict:
                                                  "x_std": x_std, **shared_arrays})
         except (KeyError, TypeError) as exc:
             raise ValueError("shared preference archive is missing its parameter contract") from exc
+    if not shared_arrays and abs(b) > float(np.finfo(np.float32).max):
+        raise ValueError("model bias exceeds float32 range")
     if _VERSION_RE.fullmatch(str(meta.get("version") or "")) is None:
         raise ValueError("meta.json is missing a valid 'version' field")
 

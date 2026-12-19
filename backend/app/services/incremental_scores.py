@@ -60,14 +60,17 @@ def calibrated_score(raw: float, reference: tuple[np.ndarray, np.ndarray]) -> fl
     if not np.isfinite(raw):
         raise ValueError("non-finite personal utility")
     values, percentiles = reference
-    return round(float(np.interp(raw, values, percentiles, left=0.01, right=99.99)), 4)
+    score = float(np.interp(raw, values, percentiles, left=0.01, right=99.99))
+    if not scoring_inputs.valid_score(score, personal=True):
+        raise ValueError("invalid calibrated score")
+    return round(score, 4)
 
 
 def score_identities(session: Session, models_dir: Path, identity_ids: list[int], *,
                      before_publish=None) -> dict:
     if session.new or session.dirty or session.deleted:
         raise ValueError("incremental scoring requires a committed input boundary")
-    version, run_id = scoring_inputs.active_publication(session)
+    version, run_id = scoring_inputs.verified_publication(session)
     result = {"run_id": run_id, "ready": 0, "missing": 0, "failed": 0,
               "unchanged": 0, "stale": 0}
     run = session.get(ScoreRun, run_id) if run_id is not None else None
@@ -117,7 +120,7 @@ def score_identities(session: Session, models_dir: Path, identity_ids: list[int]
         session.execute(update(KVSetting).where(KVSetting.key == "active_score_run_id")
             .values(value=KVSetting.value, updated_at=KVSetting.updated_at))
         session.expire_all()
-        if scoring_inputs.active_publication(session) != (version, run_id):
+        if scoring_inputs.verified_publication(session) != (version, run_id):
             session.rollback()
             result["stale"] = len(pending)
             return result
@@ -143,7 +146,10 @@ def score_identities(session: Session, models_dir: Path, identity_ids: list[int]
                 record = IncrementalIdentityScore(run_id=run_id, identity_id=identity_id,
                     input_revision=item["revision"], model_hash=model_hash, attempts=0)
                 session.add(record)
-            if record.status != "ready":
+            if (record.status != "ready" or record.model_hash != model_hash
+                    or record.raw_score is None or not np.isfinite(record.raw_score)
+                    or not scoring_inputs.valid_score(record.score, personal=True)):
+                record.model_hash = model_hash
                 record.status = item["status"]
                 record.raw_score = item["raw"]
                 record.score = item["score"]
@@ -177,7 +183,7 @@ def score_video(session: Session, models_dir: Path, video_id: int) -> dict:
 
 
 def reconcile_batch(session: Session, models_dir: Path, *, limit: int = 500) -> dict:
-    version, run_id = scoring_inputs.active_publication(session)
+    version, run_id = scoring_inputs.verified_publication(session)
     if version is None or run_id is None:
         return {"scanned": 0}
     cursor = session.get(KVSetting, CURSOR_KEY)
@@ -193,7 +199,7 @@ def reconcile_batch(session: Session, models_dir: Path, *, limit: int = 500) -> 
     session.rollback()
     session.execute(update(KVSetting).where(KVSetting.key == "active_score_run_id")
         .values(value=KVSetting.value, updated_at=KVSetting.updated_at))
-    if scoring_inputs.active_publication(session) == (version, run_id):
+    if scoring_inputs.verified_publication(session) == (version, run_id):
         cursor = session.get(KVSetting, CURSOR_KEY)
         value = json.dumps({"run_id": run_id, "after": identity_ids[-1] if identity_ids else 0})
         if cursor is None:

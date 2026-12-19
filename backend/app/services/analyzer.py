@@ -32,6 +32,7 @@ from app.db.models import AnalysisFace
 from app.services import frame_sampler, runtime_settings
 from app.services.clustering import cap_groups, cluster_embeddings, frame_constraints, merge_groups
 from app.services.face_engine import portrait_crop
+from app.services.scorer import score_samples
 
 ANALYZE_DIR_NAME = "analyze"
 INBOX_DIR_NAME = "inbox"
@@ -166,12 +167,7 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
                 max_pitch_deg=settings.max_pitch_deg,
                 clip_profile_max=settings.clip_profile_max,
                 source_frame=str(frame_path))
-            if scorer is not None:
-                for s in frame_samples:
-                    try:
-                        s.base_score = scorer.score(img, s.bbox)
-                    except ValueError:
-                        pass
+            score_samples(scorer, img, frame_samples)
             samples.extend(frame_samples)
             job.done = i + 1
             if (i + 1) % 20 == 0:
@@ -185,7 +181,8 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
             groups = cluster_embeddings(
                 embs, threshold=settings.cluster_threshold,
                 **constraints)
-            groups, _rejected = _gender_filter_detailed(groups, samples)
+            groups, _rejected = _gender_filter_detailed(
+                groups, samples, runtime_settings.get_value(session, "gender_selection"))
             groups = merge_groups(
                 embs, groups, threshold=settings.merge_threshold,
                 review_threshold=settings.merge_review_threshold,
@@ -310,12 +307,7 @@ def analyze_image(session, job, token: str, path: str | Path, filename: str) -> 
         max_pitch_deg=settings.max_pitch_deg,
         clip_profile_max=settings.clip_profile_max,
         source_frame=str(path))
-    if scorer is not None:
-        for s in samples:
-            try:
-                s.base_score = scorer.score(img, s.bbox)
-            except ValueError:
-                pass  # 裁剪过小
+    score_samples(scorer, img, samples)
     job.done = 1
     session.commit()
     result["n_samples"] = len(samples)
@@ -326,7 +318,8 @@ def analyze_image(session, job, token: str, path: str | Path, filename: str) -> 
         groups = cluster_embeddings(
             embs, threshold=settings.cluster_threshold,
             **constraints)
-        groups, _rejected = _gender_filter_detailed(groups, samples)
+        groups, _rejected = _gender_filter_detailed(
+            groups, samples, runtime_settings.get_value(session, "gender_selection"))
 
         for gi, group in enumerate(groups):
             ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))

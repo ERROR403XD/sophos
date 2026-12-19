@@ -13,6 +13,8 @@
 """
 from __future__ import annotations
 
+import logging
+import math
 from pathlib import Path
 
 import cv2
@@ -83,9 +85,30 @@ class BaseScorer:
         """原始模型输出（约 1-5 分制）。"""
         blob = preprocess_bgr_crop(img_bgr, bbox)
         out = np.asarray(self.session.run(None, {self.input_name: blob})[0]).reshape(-1)[0]
-        return float(out)
+        return _finite_raw(float(out))
 
     def score(self, img_bgr: np.ndarray, bbox: tuple[float, float, float, float]) -> float:
         """映射到 0-100。"""
-        raw = self.score_raw(img_bgr, bbox)
-        return float(round(min(100.0, max(0.0, (raw - 1.0) / 4.0 * 100.0)), 1))
+        raw = _finite_raw(self.score_raw(img_bgr, bbox))
+        return float(round((min(5.0, max(1.0, raw)) - 1.0) / 4.0 * 100.0, 1))
+
+
+def _finite_raw(raw: float) -> float:
+    if not math.isfinite(raw):
+        raise ValueError("non-finite base score")
+    return raw
+
+
+def score_samples(scorer, image, samples) -> None:
+    """异常输出和过小裁剪均保留样本，基础分记为缺失。"""
+    if scorer is None:
+        return
+    for sample in samples:
+        try:
+            value = scorer.score(image, sample.bbox)
+            if not 0 <= value <= 100:
+                raise ValueError("invalid base score")
+            sample.base_score = value
+        except ValueError as exc:
+            sample.base_score = None
+            logging.getLogger(__name__).warning("skipping base score: %s", exc)

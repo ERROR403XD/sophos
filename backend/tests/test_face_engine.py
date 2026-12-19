@@ -83,3 +83,19 @@ def test_process_frame_pipeline(engine, lena):
     assert s.pose_class in ("frontal", "near", "side")
     assert s.pose_yaw is not None and s.pose_pitch is not None
     assert 0.0 <= s.occlusion_score <= 1.0
+
+
+@pytest.mark.parametrize("options", [
+    {"clip_enabled": False},
+    {"clip_name": "absent.onnx"},
+    {"clip_prompts_name": "absent.npz"},
+])
+def test_clip_unavailable_uses_genderage(lena, options):
+    from app.services.face_engine import FaceEngine
+
+    engine = FaceEngine(MODELS, **options)
+    assert not engine.clip_ready
+    sample = engine.process_frame(lena, min_face=64)[0]
+    assert sample.clip_female_prob is None and sample.clip_profile_prob is None
+    assert sample.female_prob > 0.5
+    assert np.isfinite(sample.embedding).all()

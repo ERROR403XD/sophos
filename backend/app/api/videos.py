@@ -30,7 +30,7 @@ from starlette.concurrency import run_in_threadpool
 from app.config import settings
 from app.db.models import Video, VideoScore
 from app.db.session import get_db
-from app.services import hls, scoring_inputs, streamer
+from app.services import aggregator, hls, scoring_inputs, streamer
 
 router = APIRouter(prefix="/videos", tags=["videos"])
 
@@ -51,28 +51,84 @@ _HLS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HLS_SEGMENT_RE = re.compile(r"^seg_\d+\.ts$")
 
 
-def _score_payload(score: VideoScore | None, publication=(None, None)) -> dict:
+def _score_payload(score, publication, summary) -> dict:
     version, run_id = publication
-    ready = bool(score and version and run_id is not None and
-                 score.score_model_version == f"pers:{version}:run:{run_id}"
-                 and score.personalized_final is not None)
-    final = (score.personalized_final if ready else None) if version else (
-        score.base_final if score else None)
-    # 注意：不含 identity_count，避免覆盖 video 行的面容数（M2 曾因此返回 null）
+    if (score is None or not summary or not summary["eligible"]
+            or score.identity_count != summary["eligible"]
+            or score.base_final != summary["base"]):
+        score = None
+    if score and not version:
+        source = score.score_model_version or ""
+        expected = f"base:{summary['base_version']}"
+        if source != expected and not source.startswith(expected + ":run:"):
+            score = None
+    base = score.base_final if score else None
+    ready = bool(score and version and run_id is not None
+                 and score.score_model_version == f"pers:{version}:run:{run_id}"
+                 and score.personalized_final is not None
+                 and score.personalized_final == summary["personalized"])
+    personal = score.personalized_final if ready else None
     return {
-        "final_score": final,
-        "base_final": score.base_final if score else None,
-        "personalized_final": score.personalized_final if ready else None,
-        "score_source": score.score_model_version if score else None,
+        "final_score": personal if version else base,
+        "base_final": base,
+        "personalized_final": personal,
+        "score_source": score.score_model_version if score and (ready or not version) else None,
         "score_updated_at": score.updated_at if score else None,
         "score_status": ("ready" if ready else "pending") if version else (
-            "base" if final is not None else "unavailable"),
+            "base" if base is not None else "unavailable"),
         "score_semantics": "mean-topk-reference-percentile" if version else "base-score",
         "score_reference_run_id": run_id if version else None,
     }
 
 
-def _item(video: Video, score: VideoScore | None, publication=(None, None)) -> dict:
+def _verified_rows(db, rows, publication):
+    candidates = [video.id for video, score in rows if score and video.status == "done"]
+    grouped = aggregator.eligible_by_video(db, candidates) if candidates else {}
+    for video, score in rows:
+        identities = grouped.get(video.id)
+        summary = None
+        if identities:
+            personal = aggregator.current_personal_scores(identities, publication)
+            summary = aggregator.summarize(identities, personal)
+        yield video, _score_payload(score, publication, summary)
+
+
+def _score_page(db, stmt, publication, sort, order, offset, size):
+    """按缓存分顺序分批验证。失效行与无分行一起排在末尾，验证后才计算分页。"""
+    version, run_id = publication
+    if sort == "base_final" or (sort == "final_score" and not version):
+        col = case((VideoScore.base_final.between(0, 100), VideoScore.base_final))
+    elif version and run_id is not None:
+        source = f"pers:{version}:run:{run_id}"
+        col = case(((VideoScore.score_model_version == source)
+                    & VideoScore.personalized_final.between(0.01, 99.99),
+                    VideoScore.personalized_final))
+    else:
+        rows = db.execute(stmt.order_by(Video.id.desc()).offset(offset).limit(size)).all()
+        return list(_verified_rows(db, rows, publication))
+
+    ranked = stmt.where(Video.status == "done", col.is_not(None)).order_by(
+        col.desc() if order == "desc" else col.asc(), Video.id.desc())
+    invalid_ids = []
+    page = []
+    with db.execute(ranked.execution_options(yield_per=max(size, 64))) as result:
+        for batch in result.partitions():
+            for video, payload in _verified_rows(db, batch, publication):
+                if payload[sort] is None:
+                    invalid_ids.append(video.id)
+                elif offset:
+                    offset -= 1
+                else:
+                    page.append((video, payload))
+                    if len(page) == size:
+                        return page
+    unranked = stmt.where(or_(Video.status != "done", col.is_(None), Video.id.in_(invalid_ids)))
+    rows = db.execute(unranked.order_by(Video.id.desc()).offset(offset).limit(size - len(page))).all()
+    page.extend(_verified_rows(db, rows, publication))
+    return page
+
+
+def _item(video: Video, payload: dict) -> dict:
     stream_mode = ("missing" if video.status == "missing"
                    else streamer.decide_mode(
                        video.path, video.vcodec, video.acodec,
@@ -94,7 +150,7 @@ def _item(video: Video, score: VideoScore | None, publication=(None, None)) -> d
         # R8(ADR-029)：HLS 会话端点基路径（前端拼 {token}/index.m3u8?ss=&fallback=）
         "hls_url": f"/api/videos/{video.id}/hls",
         "updated_at": video.updated_at,
-        **_score_payload(score, publication),
+        **payload,
     }
 
 
@@ -128,17 +184,19 @@ def list_videos(page: int = 1, page_size: int = 50, q: str | None = None,
     stmt = select(Video, VideoScore).outerjoin(VideoScore, VideoScore.video_id == Video.id)
     for f in filters:
         stmt = stmt.where(f)
-    col = SORTABLE.get(sort, SORTABLE["final_score"])
-    publication = scoring_inputs.active_publication(db)
-    version, run_id = publication
-    if sort in ("final_score", "personalized_final") or sort not in SORTABLE:
-        if version:
-            col = case((VideoScore.score_model_version == f"pers:{version}:run:{run_id}",
-                        VideoScore.personalized_final), else_=None)
-        else:
-            col = VideoScore.base_final if sort != "personalized_final" else case((False, 0), else_=None)
-    stmt = stmt.order_by((col.desc() if order == "desc" else col.asc()).nulls_last(), Video.id.desc())
-    rows = db.execute(stmt.offset((page - 1) * page_size).limit(page_size)).all()
+    if sort not in SORTABLE:
+        sort = "final_score"
+    publication = scoring_inputs.verified_publication(db)
+    offset = (page - 1) * page_size
+    stmt = stmt.execution_options(populate_existing=True)
+    if sort in ("final_score", "personalized_final", "base_final"):
+        rows = _score_page(db, stmt, publication, sort, order, offset, page_size)
+    else:
+        col = SORTABLE[sort]
+        stmt = stmt.order_by((col.desc() if order == "desc" else col.asc()).nulls_last(),
+                             Video.id.desc())
+        batch = db.execute(stmt.offset(offset).limit(page_size)).all()
+        rows = list(_verified_rows(db, batch, publication))
     # R9（ADR-030）：本页容器未知的行惰性补嗅探并回写（上限=页大小 ≤200，单次
     # 读 600B）。用户在列表里看到的 play 方式与实际播放档位由此保持一致——
     # 否则".mp4 实为 TS"在列表上仍显示"直出"，移动端据此走渐进流白失败一轮。
@@ -149,7 +207,7 @@ def list_videos(page: int = 1, page_size: int = 50, q: str | None = None,
             changed = True
     if changed:
         db.commit()
-    return {"items": [_item(v, s, publication) for v, s in rows],
+    return {"items": [_item(v, payload) for v, payload in rows],
             "total": total, "page": page, "page_size": page_size}
 
 
@@ -193,12 +251,15 @@ async def get_playback_metadata(video_id: int,
 
 @router.get("/{video_id}")
 def get_video(video_id: int, db: Session = Depends(get_db)) -> dict:
-    video = db.get(Video, video_id)
+    video = db.get(Video, video_id, populate_existing=True)
     if video is None:
         raise HTTPException(status_code=404, detail={
             "code": "VIDEO_NOT_FOUND", "message": f"video {video_id} not found",
         })
-    return _item(video, db.get(VideoScore, video_id), scoring_inputs.active_publication(db))
+    score = db.get(VideoScore, video_id, populate_existing=True)
+    publication = scoring_inputs.verified_publication(db)
+    _, payload = next(_verified_rows(db, [(video, score)], publication))
+    return _item(video, payload)
 
 
 def _load_playable_video(video_id: int, db: Session) -> tuple[Video, Path, str | None, str | None]:

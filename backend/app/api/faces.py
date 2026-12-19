@@ -34,19 +34,19 @@ def _latest_ratings(db: Session, identity_ids: list[int]) -> dict[int, str]:
     return latest
 
 
-def _rep_timestamps(db: Session, rep_face_ids: list[int | None]) -> dict[int, float | None]:
-    """rep_face_id -> timestamp_sec 批量查询。"""
-    ids = [i for i in rep_face_ids if i is not None]
+def _representatives(db: Session, identities: list[FaceIdentity]) -> dict:
+    from app.db.models import Face
+
+    ids = [i.rep_face_id for i in identities if i.rep_face_id is not None]
     if not ids:
         return {}
-    from app.db.models import Face
-    rows = db.execute(select(Face.id, Face.timestamp_sec).where(Face.id.in_(ids))).all()
-    return dict(rows)
+    rows = db.execute(select(Face.id, Face.video_id, Face.identity_id,
+                             Face.timestamp_sec, Face.quality_score).where(Face.id.in_(ids)))
+    return {row.id: row for row in rows}
 
 
 def _item(identity: FaceIdentity, video: Video | None, score: FaceScore | None,
-          my_rating: str | None = None, timestamp_sec: float | None = None, *,
-          publication=(None, None), quality=None) -> dict:
+          my_rating: str | None = None, *, publication=(None, None), rep=None) -> dict:
     # R5：rep_thumb 带 ?v={updated_at} 内容版本——重处理重建 identity 后 URL
     # 变化，配合 thumbs 端点的 immutable 缓存头，浏览器可长缓存缩略图
     v = identity.updated_at or "0"
@@ -59,7 +59,9 @@ def _item(identity: FaceIdentity, video: Video | None, score: FaceScore | None,
         stream_mode = streamer.decide_mode(
             video.path, video.vcodec, video.acodec, settings.transcode_enabled)
     version, run_id = publication
-    ready = scoring_inputs.current_score(identity, score, quality, version, run_id)
+    ready = (video is not None and video.status == "done" and rep is not None
+             and rep.video_id == identity.video_id and rep.identity_id == identity.id
+             and scoring_inputs.current_score(identity, score, rep.quality_score, version, run_id))
     return {
         "id": identity.id,
         "video_id": identity.video_id,
@@ -71,24 +73,18 @@ def _item(identity: FaceIdentity, video: Video | None, score: FaceScore | None,
         "stream_mode": stream_mode,
         "duration_sec": video.duration_sec if video else None,  # R10：播放器钉真实总时长
         "rep_thumb": f"/api/thumbs/{identity.id}.jpg?v={v}",
-        "timestamp_sec": timestamp_sec,
+        "timestamp_sec": rep.timestamp_sec if rep else None,
         "n_samples": identity.n_samples,
         "female_prob_mean": identity.female_prob_mean,  # R1(P1)：identity 级性别置信度
         "clip_female_mean": identity.clip_female_mean,  # R2：CLIP 第二意见（一致同意门控第二票）
         "occluded": bool(identity.occluded),            # R1(P2)：遮挡标记（auto/manual）
-        "base_score": score.base_score if score else None,
+        "base_score": score.base_score if score and scoring_inputs.valid_score(score.base_score) else None,
         "personalized_score": score.personalized_score if ready else None,
         "personalized_status": "ready" if ready else "pending" if version else "inactive",
         "score_reference_run_id": run_id if version else None,
         "personalized_semantics": "published-reference-percentile",
         "my_rating": my_rating,
     }
-
-
-def _rep_qualities(db: Session, identities: list[FaceIdentity]) -> dict:
-    from app.db.models import Face
-    identifiers = [identity.rep_face_id for identity in identities if identity.rep_face_id is not None]
-    return dict(db.execute(select(Face.id, Face.quality_score).where(Face.id.in_(identifiers))).all())
 
 
 @router.get("")
@@ -141,11 +137,10 @@ def list_faces(page: int = 1, page_size: int = 50, video_id: int | None = None,
         stmt = stmt.order_by(FaceIdentity.id).offset((page - 1) * page_size).limit(page_size)
         rows = db.execute(stmt).all()
     ratings = _latest_ratings(db, [i.id for i, _, _ in rows])
-    stamps = _rep_timestamps(db, [i.rep_face_id for i, _, _ in rows])
-    qualities = _rep_qualities(db, [identity for identity, _, _ in rows])
-    publication = scoring_inputs.active_publication(db)
-    return {"items": [_item(i, v, s, ratings.get(i.id), stamps.get(i.rep_face_id),
-                           publication=publication, quality=qualities.get(i.rep_face_id))
+    reps = _representatives(db, [identity for identity, _, _ in rows])
+    publication = scoring_inputs.verified_publication(db)
+    return {"items": [_item(i, v, s, ratings.get(i.id), rep=reps.get(i.rep_face_id),
+                           publication=publication)
                       for i, v, s in rows],
             "total": total, "page": page, "page_size": page_size}
 
@@ -180,13 +175,10 @@ def get_pair(strategy: str | None = None, db: Session = Depends(get_db)) -> dict
     ).all()
     by_id = {i.id: (i, v, s) for i, v, s in rows}
     a, b = picked
-    stamps = _rep_timestamps(db, [by_id[a][0].rep_face_id, by_id[b][0].rep_face_id])
-    qualities = _rep_qualities(db, [by_id[a][0], by_id[b][0]])
-    publication = scoring_inputs.active_publication(db)
-    return {"a": _item(*by_id[a], timestamp_sec=stamps.get(by_id[a][0].rep_face_id),
-                       publication=publication, quality=qualities.get(by_id[a][0].rep_face_id)),
-            "b": _item(*by_id[b], timestamp_sec=stamps.get(by_id[b][0].rep_face_id),
-                       publication=publication, quality=qualities.get(by_id[b][0].rep_face_id))}
+    reps = _representatives(db, [by_id[a][0], by_id[b][0]])
+    publication = scoring_inputs.verified_publication(db)
+    return {"a": _item(*by_id[a], rep=reps.get(by_id[a][0].rep_face_id), publication=publication),
+            "b": _item(*by_id[b], rep=reps.get(by_id[b][0].rep_face_id), publication=publication)}
 
 
 @router.post("/pair/compare", status_code=200)
@@ -421,7 +413,7 @@ def get_face(identity_id: int, db: Session = Depends(get_db)) -> dict:
     ratings = _latest_ratings(db, [identity_id])
     return {
         **_item(identity, video, score, ratings.get(identity_id),
-                publication=scoring_inputs.active_publication(db), quality=rep.quality_score if rep else None),
-        "timestamp_sec": rep.timestamp_sec if rep else None,
-        "rep_quality": rep.quality_score if rep else None,
+                publication=scoring_inputs.verified_publication(db), rep=rep),
+        "rep_quality": (rep.quality_score if rep and rep.quality_score is not None
+                        and 0 <= rep.quality_score <= 1 else None),
     }

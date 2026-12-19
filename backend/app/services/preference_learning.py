@@ -5,6 +5,8 @@ import math
 
 import numpy as np
 
+from app.services import scoring_inputs
+
 LABEL_SCHEMA = "shared-preference-v3"
 FEATURE_DIM = 514
 EMBEDDING_DIM = 512
@@ -193,9 +195,9 @@ def fit(batch: dict, *, regularization: float = 1.0, pca_dim: int | None = None,
 
 def predict(model: dict, features: np.ndarray) -> np.ndarray:
     values = np.asarray(features, dtype=np.float64)
-    if values.shape[-1] != FEATURE_DIM or not np.isfinite(values).all():
+    if values.shape[-1:] != (FEATURE_DIM,):
         raise ValueError("invalid preference prediction features")
-    standardized = np.clip((values - model["x_mean"]) / model["x_std"], -10, 10)
+    standardized = scoring_inputs.standardized_features(model, values)
     result = standardized @ model["w"] + model["b"]
     if not np.isfinite(result).all():
         raise ValueError("non-finite preference prediction")
