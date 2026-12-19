@@ -1,8 +1,9 @@
 """聚类测试（M3）：合成 embedding 两组分离 → 恰好两簇；单样本自成一组。
 R1(P3) 追加：合并 pass（组间余弦二次合并）。"""
 import numpy as np
+import pytest
 
-from app.services.clustering import cluster_embeddings, merge_groups
+from app.services.clustering import cap_groups, cluster_embeddings, merge_groups
 
 
 def _cluster(direction, n, seed):
@@ -107,7 +108,7 @@ def test_merge_cooccurrence_forbids_layer2():
     b = _cluster([0.75, 0.6614, 0, 0], 2, seed=42)
     embs = np.vstack([a, b])
     groups = [[0, 1, 2], [3, 4]]
-    ts = [0.0, 2.0, 4.0, 3.9, 4.1]  # 样本 2（t=4）与样本 3/4（t≈4）同帧
+    ts = [0.0, 2.0, 4.0, 3.9, 6.0]  # 样本 2 与样本 3 在容差内，各输入组内部无冲突
     merged = merge_groups(embs, groups, threshold=0.78, review_threshold=0.72,
                           sample_timestamps=ts)
     assert len(merged) == 2  # 仍为两组
@@ -126,7 +127,7 @@ def test_initial_cluster_splits_same_frame_samples():
     groups = cluster_embeddings(
         embs, threshold=0.68, sample_timestamps=timestamps)
 
-    assert all(len(set(timestamps[i] for i in group)) == 1 for group in groups)
+    assert all(len(set(timestamps[i] for i in group)) == len(group) for group in groups)
     assert sorted(i for group in groups for i in group) == list(range(8))
 
 
@@ -213,3 +214,64 @@ def test_merge_singleton_tier_respects_floor_and_cooccurrence():
     merged = merge_groups(embs2, [[0], [1]], threshold=0.78, singleton_threshold=0.74,
                           sample_timestamps=[2.0, 2.2])
     assert merged == [[0], [1]]
+
+
+def test_repeated_identity_survives_distinct_frames():
+    embeddings = np.tile([1., 0.], (20, 1))
+    timestamps = list(range(0, 40, 2))
+    assert cluster_embeddings(embeddings, sample_timestamps=timestamps) == [list(range(20))]
+
+
+def test_bridge_cannot_reunite_cooccurring_faces():
+    embeddings = np.tile([1., 0.], (3, 1))
+    times = [0., 0., 2.]
+    initial = cluster_embeddings(embeddings, sample_timestamps=times)
+    merged = merge_groups(embeddings, initial, sample_timestamps=times)
+    capped = cap_groups(embeddings, merged, 1, sample_timestamps=times)
+    for groups in (initial, merged, capped):
+        assert len(groups) == 2
+        assert sorted(i for group in groups for i in group) == [0, 1, 2]
+        assert all(not {0, 1}.issubset(group) for group in groups)
+
+
+def test_conflicts_repaired_even_when_merging_is_skipped():
+    embeddings = np.asarray([[1., 0.], [0., 1.], [0., 1.], [1., 0.]])
+    times = [0., 0., 2., 2.]
+    groups = [[0, 1, 2, 3]]
+    expected = [[0, 3], [1, 2]]
+    assert merge_groups(embeddings, groups, sample_timestamps=times) == expected
+    assert cap_groups(embeddings, groups, 0, sample_timestamps=times) == expected
+
+
+def test_source_frame_distinguishes_phases_and_falls_back_to_tolerance():
+    from types import SimpleNamespace
+    from app.services.clustering import frame_constraints
+
+    samples = [SimpleNamespace(source_frame=path, timestamp_sec=t) for path, t in
+               [('base/f1.jpg', 0.), ('phase/f1.jpg', .5), ('base/f1.jpg', 0.)]]
+    embeddings = np.tile([1., 0.], (3, 1))
+    groups = cluster_embeddings(embeddings, **frame_constraints(samples, .5))
+    assert len(groups) == 2
+    assert all(not {0, 2}.issubset(group) for group in groups)
+    samples[1].source_frame = None
+    assert len(cluster_embeddings(embeddings, **frame_constraints(samples, .5))) == 3
+
+
+@pytest.mark.parametrize("times,tolerance", [([0.], .5), ([0., np.nan], .5), ([0., 1.], -.1)])
+def test_invalid_frame_constraints_rejected(times, tolerance):
+    with pytest.raises(ValueError, match="timestamps"):
+        cluster_embeddings(np.eye(2), sample_timestamps=times, cooccur_tolerance=tolerance)
+
+
+def test_randomized_conflict_free_partition_across_all_stages():
+    rng = np.random.default_rng(20261219)
+    for size in range(2, 32):
+        embeddings = _cluster([1, 0, 0, 0], size, seed=size)
+        times = rng.integers(0, size, size=size) * .5
+        initial = cluster_embeddings(embeddings, sample_timestamps=times)
+        merged = merge_groups(embeddings, initial, sample_timestamps=times)
+        capped = cap_groups(embeddings, merged, 1, sample_timestamps=times)
+        for groups in (initial, merged, capped):
+            assert sorted(i for group in groups for i in group) == list(range(size))
+            for group in groups:
+                assert np.all(np.diff(np.sort(times[group])) > .5)

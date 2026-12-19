@@ -24,29 +24,61 @@ def cosine_matrix(embs: np.ndarray) -> np.ndarray:
     return np.clip(sim, 0.0, 1.0)
 
 
-def _split_cooccurring(group: list[int], sample_timestamps,
-                       tolerance: float) -> list[list[int]]:
-    if sample_timestamps is None or len(group) <= 1:
-        return [group]
-    parent = {index: index for index in group}
+def frame_constraints(samples, tolerance: float) -> dict:
+    """抽帧来源完整时用帧编号精确判断共现，避免相邻补采相位被判为同帧。"""
+    frames = [sample.source_frame for sample in samples]
+    if all(frames):
+        frame_ids = {frame: index for index, frame in enumerate(dict.fromkeys(frames))}
+        return {"sample_timestamps": [frame_ids[frame] for frame in frames],
+                "cooccur_tolerance": 0.0}
+    return {"sample_timestamps": [sample.timestamp_sec for sample in samples],
+            "cooccur_tolerance": tolerance}
 
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
 
-    for position, index in enumerate(group):
-        for other in group[position + 1:]:
-            if abs(float(sample_timestamps[index] - sample_timestamps[other])) > tolerance:
-                continue
-            left, right = find(index), find(other)
-            if left != right:
-                parent[left] = right
-    components: dict[int, list[int]] = {}
-    for index in group:
-        components.setdefault(find(index), []).append(index)
-    return [sorted(component) for component in components.values()]
+def _validated_times(timestamps, size: int, tolerance: float) -> np.ndarray | None:
+    if timestamps is None:
+        return None
+    times = np.asarray(timestamps, dtype=np.float64)
+    if (times.shape != (size,) or not np.isfinite(times).all()
+            or not np.isfinite(tolerance) or tolerance < 0):
+        raise ValueError("invalid frame timestamps or cooccurrence tolerance")
+
+    return times
+
+
+def _split_cooccurring(embs, groups, times, tolerance: float) -> list[list[int]]:
+    """标签传播可经第三张脸连接冲突样本。仅拆分有冲突的簇，按余弦选择兼容子组。"""
+    if times is None:
+        return [list(group) for group in groups]
+    result = []
+    for group in groups:
+        ordered = sorted(group, key=lambda i: (times[i], i))
+        if len(group) < 2 or np.all(np.diff(times[ordered]) > tolerance):
+            result.append(list(group))
+            continue
+        parts: list[list[int]] = []
+        sums: list[np.ndarray] = []
+        for index in ordered:
+            # 时间单调递增，只需检查子组最后一条，就能保证与该组所有成员互斥。
+            vector = np.asarray(embs[index], dtype=np.float64)
+            best = None
+            best_similarity = -np.inf
+            for position, members in enumerate(parts):
+                if times[index] - times[members[-1]] <= tolerance:
+                    continue
+                center = sums[position]
+                similarity = float(vector @ center) / max(float(np.linalg.norm(center)), 1e-9)
+                if similarity > best_similarity:
+                    best = position
+                    best_similarity = similarity
+            if best is None:
+                parts.append([index])
+                sums.append(vector.copy())
+            else:
+                parts[best].append(index)
+                sums[best] += vector
+        result.extend(sorted(part) for part in parts)
+    return result
 
 
 def cluster_embeddings(embs: np.ndarray, threshold: float = 0.68,
@@ -58,15 +90,14 @@ def cluster_embeddings(embs: np.ndarray, threshold: float = 0.68,
     if n == 0:
         return []
     labels = list(range(n))
-    if n == 1:
-        return [labels]
     sim = cosine_matrix(np.asarray(embs, dtype=np.float32))
-    neighbors = [np.where(sim[i] >= threshold)[0].tolist() for i in range(n)]
-    if sample_timestamps is not None:
-        for i in range(n):
-            neighbors[i] = [j for j in neighbors[i] if i == j or not _cooccurs(
-                np.asarray([sample_timestamps[i]]),
-                np.asarray([sample_timestamps[j]]), cooccur_tolerance)]
+    times = _validated_times(sample_timestamps, n, cooccur_tolerance)
+    neighbors = []
+    for i, row in enumerate(sim):
+        candidates = np.flatnonzero(row >= threshold)
+        if times is not None:
+            candidates = candidates[np.abs(times[candidates] - times[i]) > cooccur_tolerance]
+        neighbors.append(candidates.tolist())
     rng = random.Random(seed)
     for _ in range(iterations):
         order = list(range(n))
@@ -88,8 +119,7 @@ def cluster_embeddings(embs: np.ndarray, threshold: float = 0.68,
     groups: dict[int, list[int]] = {}
     for i, lb in enumerate(labels):
         groups.setdefault(lb, []).append(i)
-    return [part for g in groups.values()
-            for part in _split_cooccurring(g, sample_timestamps, cooccur_tolerance)]
+    return _split_cooccurring(embs, groups.values(), times, cooccur_tolerance)
 
 
 def _cooccurs(ts_a: np.ndarray, ts_b: np.ndarray, tolerance: float) -> bool:
@@ -136,14 +166,14 @@ def merge_groups(embs: np.ndarray, groups: list[list[int]], threshold: float = 0
       （干净掩码 / 时间戳秒），由 pipeline 从 FaceSample 提供；单测可省略
       （省略时视为全部干净、无时间戳=无共现证据）。
     """
-    merged = [list(g) for g in groups]
+    times = _validated_times(sample_timestamps, len(embs), cooccur_tolerance)
+    merged = _split_cooccurring(embs, groups, times, cooccur_tolerance)
     if len(merged) <= 1:
         return merged
     E = np.asarray(embs, dtype=np.float32)
     clean_of = [g if sample_clean is None else
                 [i for i in g if sample_clean[i]] for g in merged]
-    ts_of = ([np.asarray([sample_timestamps[i] for i in g])
-              if sample_timestamps is not None else None for g in merged])
+    ts_of = [times[g] if times is not None else None for g in merged]
     for _ in range(max_rounds):
         means = np.stack([E[g].mean(axis=0) for g in merged])
         sim = cosine_matrix(means)
@@ -184,8 +214,7 @@ def merge_groups(embs: np.ndarray, groups: list[list[int]], threshold: float = 0
         # 合并后重算两层的辅助信息（clean 下标 / 时间戳随组并集）
         clean_of[best_i] = (merged[best_i] if sample_clean is None else
                             [i for i in merged[best_i] if sample_clean[i]])
-        ts_of[best_i] = (np.asarray([sample_timestamps[i] for i in merged[best_i]])
-                         if sample_timestamps is not None else None)
+        ts_of[best_i] = times[merged[best_i]] if times is not None else None
         del clean_of[best_j]
         del ts_of[best_j]
     return [sorted(g) for g in merged]
@@ -208,12 +237,12 @@ def cap_groups(embs: np.ndarray, groups: list[list[int]], max_groups: int,
     （上限=5 时尤其关键）。护栏与 merge pass 同口径；max_groups ≤ 0 表示
     不限制。返回组内样本下标升序；时间戳数组与 groups 下标对齐（单测可省略）。
     """
-    capped = [list(g) for g in groups]
+    times = _validated_times(sample_timestamps, len(embs), cooccur_tolerance)
+    capped = _split_cooccurring(embs, groups, times, cooccur_tolerance)
     if max_groups is None or max_groups <= 0 or len(capped) <= max_groups:
         return capped
     E = np.asarray(embs, dtype=np.float32)
-    ts_of = ([np.asarray([sample_timestamps[i] for i in g])
-              if sample_timestamps is not None else None for g in capped])
+    ts_of = [times[g] if times is not None else None for g in capped]
 
     def _means_mat() -> np.ndarray:
         return np.stack([E[g].mean(axis=0) for g in capped])
@@ -263,8 +292,7 @@ def cap_groups(embs: np.ndarray, groups: list[list[int]], max_groups: int,
             if best_i < 0:
                 break  # 组件内无可强并对：宁可超限也不误并
             capped[best_i] = capped[best_i] + capped[best_j]
-            ts_of[best_i] = (np.asarray([sample_timestamps[i] for i in capped[best_i]])
-                             if sample_timestamps is not None else None)
+            ts_of[best_i] = times[capped[best_i]] if times is not None else None
             members.remove(best_j)
     kept = sorted(m for members in components.values() for m in members)
     return [sorted(capped[i]) for i in kept]

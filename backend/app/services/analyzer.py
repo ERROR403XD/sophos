@@ -30,7 +30,7 @@ import numpy as np
 from app.config import settings
 from app.db.models import AnalysisFace
 from app.services import frame_sampler, runtime_settings
-from app.services.clustering import cap_groups, cluster_embeddings, merge_groups
+from app.services.clustering import cap_groups, cluster_embeddings, frame_constraints, merge_groups
 from app.services.face_engine import portrait_crop
 
 ANALYZE_DIR_NAME = "analyze"
@@ -181,25 +181,23 @@ def analyze_video(session, job, token: str, path: str | Path, filename: str,
 
         if samples:
             embs = np.stack([s.embedding for s in samples])
+            constraints = frame_constraints(samples, settings.merge_cooccur_tolerance_sec)
             groups = cluster_embeddings(
                 embs, threshold=settings.cluster_threshold,
-                sample_timestamps=[s.timestamp_sec for s in samples],
-                cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
+                **constraints)
             groups, _rejected = _gender_filter_detailed(groups, samples)
             groups = merge_groups(
                 embs, groups, threshold=settings.merge_threshold,
                 review_threshold=settings.merge_review_threshold,
-                cooccur_tolerance=settings.merge_cooccur_tolerance_sec,
                 sample_clean=[_is_clean(s) for s in samples],
-                sample_timestamps=[s.timestamp_sec for s in samples],
+                **constraints,
                 singleton_threshold=settings.merge_singleton_threshold)
             max_per_person = runtime_settings.get_value(session, "max_faces_per_person")
             if max_per_person > 0 and len(groups) > max_per_person:
                 groups = cap_groups(
                     embs, groups, max_per_person,
                     floor=settings.cap_merge_floor,
-                    cooccur_tolerance=settings.merge_cooccur_tolerance_sec,
-                    sample_timestamps=[s.timestamp_sec for s in samples])
+                    **constraints)
 
             for gi, group in enumerate(groups):
                 ranked = sorted(group, key=lambda idx: _sample_rank(samples[idx]))
@@ -324,10 +322,10 @@ def analyze_image(session, job, token: str, path: str | Path, filename: str) -> 
 
     if samples:
         embs = np.stack([s.embedding for s in samples])
+        constraints = frame_constraints(samples, settings.merge_cooccur_tolerance_sec)
         groups = cluster_embeddings(
             embs, threshold=settings.cluster_threshold,
-            sample_timestamps=[s.timestamp_sec for s in samples],
-            cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
+            **constraints)
         groups, _rejected = _gender_filter_detailed(groups, samples)
 
         for gi, group in enumerate(groups):

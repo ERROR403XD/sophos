@@ -32,7 +32,7 @@ from app.services.face_engine import FaceEngine, FaceSample, portrait_crop
 from app.services.jobs import (JobInterrupted, check_point, make_detail_updater,
                                register_handler, submit_job)
 from app.services.kv import get_work_dirs
-from app.services.clustering import cap_groups, cluster_embeddings, merge_groups
+from app.services.clustering import cap_groups, cluster_embeddings, frame_constraints, merge_groups
 from app.services.scorer import BaseScorer
 from app.services.scanner import scan_all
 from app.services import thumbs
@@ -501,8 +501,7 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
             initial_groups = cluster_embeddings(
                 np.stack([s.embedding for s in samples]),
                 threshold=settings.cluster_threshold,
-                sample_timestamps=[s.timestamp_sec for s in samples],
-                cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
+                **frame_constraints(samples, settings.merge_cooccur_tolerance_sec))
             if (settings.phase_resample_enabled
                     and len(frames) <= settings.phase_resample_max_frames
                     and _needs_phase_resample(initial_groups, samples)):
@@ -517,10 +516,10 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
                     set_detail, (0.25, 0.75))
             embs = np.stack([s.embedding for s in samples])
             # R1 流水线顺序（ADR-014）：聚类 → 性别裁决 → 合并 pass → 修剪/入库
+            constraints = frame_constraints(samples, settings.merge_cooccur_tolerance_sec)
             groups = cluster_embeddings(
                 embs, threshold=settings.cluster_threshold,
-                sample_timestamps=[s.timestamp_sec for s in samples],
-                cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
+                **constraints)
             n_after_cluster = len(groups)
             # R6：性别裁决同时记下被拒 cluster 的证据（全部被拒时供保底复核）
             groups, rejected_by_gender = _gender_filter_detailed(groups, samples)
@@ -531,9 +530,8 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
             groups = merge_groups(
                 embs, groups, threshold=settings.merge_threshold,
                 review_threshold=settings.merge_review_threshold,
-                cooccur_tolerance=settings.merge_cooccur_tolerance_sec,
                 sample_clean=[_is_clean(s) for s in samples],
-                sample_timestamps=[s.timestamp_sec for s in samples],
+                **constraints,
                 singleton_threshold=settings.merge_singleton_threshold)
             # R5（ADR-023）：同一视频同一人最多保留 max_faces_per_person 张面容
             #（runtime_settings 可覆盖；0 = 不限制）。余下护栏与合并 pass 同口径。
@@ -543,8 +541,7 @@ def _process_video(session: Session, engine: FaceEngine, video: Video,
                 groups = cap_groups(
                     embs, groups, max_per_person,
                     floor=settings.cap_merge_floor,
-                    cooccur_tolerance=settings.merge_cooccur_tolerance_sec,
-                    sample_timestamps=[s.timestamp_sec for s in samples])
+                    **constraints)
                 cap_merged_groups = before_cap - len(groups)
                 log.info("video %s face cap: %d -> %d (max_faces_per_person=%d, "
                          "floor=%.2f)", video.id, before_cap, len(groups),

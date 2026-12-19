@@ -25,10 +25,10 @@ from app.services.pipeline import (_collect_phase_samples, _gender_filter_detail
                                    _needs_phase_resample,
                                    _needs_rare_frontal_resample, _rescue_group,
                                    _sample_rank)
-from app.services.clustering import cap_groups, cluster_embeddings, merge_groups
+from app.services.clustering import cap_groups, cluster_embeddings, frame_constraints, merge_groups
 
 log = logging.getLogger("sophos.shadow_extraction")
-AGGREGATION_VERSION = "s2-shadow-v4"
+AGGREGATION_VERSION = "s2-shadow-v5"
 
 
 def _dedupe_phase_samples(samples: list[FaceSample], start: int) -> None:
@@ -251,8 +251,7 @@ def execute_run(session: Session, run: ExtractionRun, engine, job: Job,
         initial_groups = cluster_embeddings(
             np.stack([sample.embedding for sample in samples]) if samples else np.empty((0, 0)),
             threshold=settings.cluster_threshold,
-            sample_timestamps=[sample.timestamp_sec for sample in samples],
-            cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
+            **frame_constraints(samples, settings.merge_cooccur_tolerance_sec))
         phase_samples = 0
         if (samples and settings.phase_resample_enabled
                 and len(frames) <= settings.phase_resample_max_frames
@@ -274,11 +273,11 @@ def execute_run(session: Session, run: ExtractionRun, engine, job: Job,
                 (0.25, 0.75))
             _dedupe_phase_samples(samples, start)
             phase_samples += len(samples) - start
+        constraints = frame_constraints(samples, settings.merge_cooccur_tolerance_sec)
         groups = cluster_embeddings(
             np.stack([sample.embedding for sample in samples]) if samples else np.empty((0, 0)),
             threshold=settings.cluster_threshold,
-            sample_timestamps=[sample.timestamp_sec for sample in samples],
-            cooccur_tolerance=settings.merge_cooccur_tolerance_sec)
+            **constraints)
         groups, rejected = _gender_filter_detailed(groups, samples)
         rescued_groups = 0
         if not groups and rejected:
@@ -291,18 +290,16 @@ def execute_run(session: Session, run: ExtractionRun, engine, job: Job,
             groups = merge_groups(
                 embeddings, groups, threshold=settings.merge_threshold,
                 review_threshold=settings.merge_review_threshold,
-                cooccur_tolerance=settings.merge_cooccur_tolerance_sec,
                 sample_clean=[not sample.occlusion_score
                               or sample.occlusion_score < 0.6 for sample in samples],
-                sample_timestamps=[sample.timestamp_sec for sample in samples],
+                **constraints,
                 singleton_threshold=settings.merge_singleton_threshold)
             max_per_person = settings.max_faces_per_person
             if max_per_person > 0 and len(groups) > max_per_person:
                 groups = cap_groups(
                     embeddings, groups, max_per_person,
                     floor=settings.cap_merge_floor,
-                    cooccur_tolerance=settings.merge_cooccur_tolerance_sec,
-                    sample_timestamps=[sample.timestamp_sec for sample in samples])
+                    **constraints)
         observations = []
         for sample in samples:
             observation = _persist_observation(session, run, sample, root)
